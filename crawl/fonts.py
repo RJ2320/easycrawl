@@ -143,3 +143,23 @@ def resolve(spec: str) -> Optional[FontFace]:
         if f:
             return f
     return None
+
+def matching_family_face(faces, old_style):
+    """Prefer the same named face, then the nearest weight with the same slant."""
+    def normalized(style):
+        return "".join(c for c in style.casefold() if c.isalpha())
+    def weight(style):
+        for word,value in (("thin",100),("extralight",200),("ultralight",200),("light",300),
+                           ("medium",500),("semibold",600),("demibold",600),("demi",600),
+                           ("extrabold",800),("ultrabold",800),("black",900),("heavy",900),("bold",700)):
+            if word in style:
+                return value
+        return 400
+    def italic(style):
+        return "italic" in style or "oblique" in style
+    original=normalized(old_style)
+    def score(face):
+        style=normalized(face.style)
+        return (style!=original,italic(style)!=italic(original),abs(weight(style)-weight(original)),
+                style not in ("regular","roman","book"))
+    return min(faces,key=score)

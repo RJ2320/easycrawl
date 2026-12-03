@@ -22,6 +22,7 @@ class TextStyle:
     color: Tuple[float, float, float] = (1.0, 1.0, 1.0)  # 0..1 linear-ish RGB
     italic: bool = False
     bold: bool = False
+    small_caps: bool = False
 
 
 @dataclass

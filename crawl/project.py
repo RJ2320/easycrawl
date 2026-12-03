@@ -166,13 +166,15 @@ class Project:
             p.timing = Timing.from_dict(d["timing"])
         return p
 
-    def create_snapshot(self, name: str) -> dict:
+    def create_snapshot(self, name: str, *, rows=None) -> dict:
         name = name.strip()
         if not name:
             raise ValueError("Give the snapshot a name.")
         state = copy.deepcopy({k: v for k, v in self.to_dict().items() if k != "snapshots"})
         # Capture actual credits even when the source has not been edited yet.
-        if state["rows"] is None:
+        if rows is not None:
+            state["rows"] = copy.deepcopy(rows)
+        elif state["rows"] is None:
             state["rows"] = copy.deepcopy(read_source(self, self.source)[0]) if self.source else []
         snapshot = {"id": uuid4().hex, "name": name,
                     "created_at": datetime.now(timezone.utc).isoformat(), "state": state}
@@ -367,6 +369,7 @@ def crawl_from_rows(project: Project, rows) -> Crawl:
             lg.path = project.logos[lg.label]
         cfg = project.logo_settings.get(lg.label)
         if cfg:
+            lg.crop = tuple(cfg["crop"]) if cfg.get("crop") else None
             lg.mode = "grayscale" if cfg.get("mode") == "grayscale" else "original"
             lg.invert = bool(cfg.get("invert", False))
             lg.scale = max(0.05, float(cfg.get("scale", 1.0)))

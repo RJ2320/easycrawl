@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from itertools import groupby
 from dataclasses import replace
 import re
 from typing import List, Optional
@@ -140,6 +141,20 @@ def runs(style: TextStyle, value: str):
         yield style, value[start:]
 
 
+def glyph_runs(style: TextStyle, value: str):
+    """Font runs as drawn, including smaller capitals on the common baseline."""
+    for face, part in runs(style, value):
+        if not face.small_caps or face.uppercase:
+            yield face, part
+            continue
+        for lower, letters in groupby(part, key=str.islower):
+            segment = "".join(letters)
+            if lower:
+                yield replace(face, size=max(1, round(face.size * .75)), small_caps=False), segment.upper()
+            else:
+                yield face, segment
+
+
 def metrics(style: TextStyle, scale: float = 1.0):
     """(ascent, descent) in px, positive numbers."""
     return font_for(style, scale).getmetrics()
@@ -168,7 +183,7 @@ def width(style: TextStyle, s: str, scale: float = 1.0) -> float:
     s = display_text(style, s)
     if not s:
         return 0.0
-    parts = list(runs(style, s))
+    parts = list(glyph_runs(style, s))
     return sum(advance_width(font_for(st, scale),value) + max(0, len(value) - 1) * st.tracking * scale
                for st, value in parts) + max(0, len(parts) - 1) * style.tracking * scale
 

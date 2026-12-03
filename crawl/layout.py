@@ -286,7 +286,7 @@ def layout(crawl: Crawl, look: Look, flex: float = 1.0, column_width=None, align
                 # Each logo has its own height (scale); the row is as tall as
                 # the tallest and the others centre on it. dx/dy then nudge a
                 # logo off that automatic spot without moving anything else.
-                sizes = [logos.size(lg.path, look.logo_height, look.logo_balance, lg.scale, lg.invert, lg.black)
+                sizes = [logos.size(lg.path, look.logo_height, look.logo_balance, lg.scale, lg.invert, lg.black, lg.crop)
                          for lg in b.logos]
                 widths, heights = [w for w, _ in sizes], [hh for _, hh in sizes]
                 total = sum(widths) + look.logo_gap * (len(widths) - 1)
@@ -305,7 +305,7 @@ def layout(crawl: Crawl, look: Look, flex: float = 1.0, column_width=None, align
                 for lg, w, hh in zip(b.logos, widths, heights):
                     item_y = y + (h - hh) // 2 + lg.dy
                     L.logos.append(LogoItem(lg.label, lg.path, int(round(x)) + lg.dx, item_y, w, hh, lg.invert,
-                                            logos.ink_box(lg.path, lg.invert, lg.black), lg.dx, lg.dy,
+                                            logos.ink_box(lg.path, lg.invert, lg.black, lg.crop), lg.dx, lg.dy,
                                             lg.black, lg.white, lg.mode, b.row,pen+(h-hh)//2+lg.dy))
                     bottom = max(bottom, item_y + hh)
                     x += w + logo_gap
@@ -346,7 +346,7 @@ def _vertical_bounds(lines,artwork,look,ideal=False,natural=False):
     tops=[];bottoms=[];styles=look.styles()
     for line in lines:
         y=line.ideal_y if ideal and line.ideal_y is not None else line.y
-        for style,value in text.runs(line.text_style or styles[line.style],line.text):
+        for style,value in text.glyph_runs(line.text_style or styles[line.style],line.text):
             a,b,c,d=text.ink_bounds(text.font_for(style),value)
             if c>a and d>b:
                 tops.append(y+b);bottoms.append(y+d)

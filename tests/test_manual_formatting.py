@@ -322,3 +322,80 @@ def test_look_all_colors_include_music_and_preserve_cell_overrides(tmp_path, mon
     from crawl.export import needs_colour
     assert needs_colour(p.look,layout(load_crawl(p),p.look))
     win._debounce.stop();win._unsaved=False;win.close()
+
+
+def test_global_family_preserves_sizes_weights_and_cell_fonts(monkeypatch):
+    from dataclasses import asdict
+    from crawl import fonts
+    from crawl.ui.main_window import MainWindow
+    p=Project(rows=[['Role','','Name']])
+    p.cell_formats=[dict(start=0,end=0,column=2,font=p.look.name.font)]
+    win=MainWindow(p);win._debounce.stop()
+    before={k:asdict(st) for k,st in p.look.styles().items()}
+    override=p.cell_formats[0]['font']
+    available=fonts.families()
+    family=next(f for f,faces in available.items() if {'regular','bold'}<={v.style.lower() for v in faces})
+    from PySide6.QtWidgets import QDialog,QComboBox
+    def choose(dialog):
+        dialog.findChild(QComboBox).setCurrentText(family)
+        return QDialog.Accepted
+    monkeypatch.setattr(QDialog,'exec',choose)
+    win.look_panel.all_families.click()
+    for key,st in p.look.styles().items():
+        assert st.font.startswith(family+':')
+        assert {k:v for k,v in asdict(st).items() if k!='font'}=={k:v for k,v in before[key].items() if k!='font'}
+    assert p.cell_formats[0]['font']==override
+    assert win.music_panel.editors['song'].font.value()==p.look.song.font
+    audition={key:st.font for key,st in p.look.styles().items()}
+    win.sheet_editor.apply_cell_format({'bold':True},cells=[(0,2)])
+    win.tabs.setCurrentWidget(win.look_tabs)
+    win.undo_action.trigger()
+    assert p.cell_formats[0]["bold"]
+    assert not win.undo_action.isEnabled()
+    assert {key:st.font for key,st in p.look.styles().items()}=={key:st['font'] for key,st in before.items()}
+    assert p.cell_formats[0]['font']==override
+    win.tabs.setCurrentWidget(win.sheet_editor)
+    win.sheet_editor.table.item(0,2).setText('Revised name')
+    win.tabs.setCurrentWidget(win.look_tabs)
+    assert win.redo_action.text()=='Redo Look change'
+    win.redo_action.trigger()
+    assert win.sheet_editor.rows()[0][2]=='Revised name'
+    assert {key:st.font for key,st in p.look.styles().items()}==audition
+    assert win.look_panel.editors['name'].font.value()==audition['name']
+    assert win.music_panel.editors['song'].font.value()==audition['song']
+    win.tabs.setCurrentWidget(win.sheet_editor)
+    win.undo_action.trigger()
+    assert win.sheet_editor.rows()[0][2]=='Name' and p.cell_formats[0]['bold']
+    win.undo_action.trigger()
+    assert 'bold' not in p.cell_formats[0]
+    assert {key:st.font for key,st in p.look.styles().items()}==audition
+    faces=[fonts.FontFace('Family',style,'stub') for style in ('Black','Regular','Bold','Bold Italic')]
+    assert fonts.matching_family_face(faces,'SemiBold').style=='Bold'
+    assert fonts.matching_family_face(faces,'Book').style=='Regular'
+    assert fonts.matching_family_face(faces,'SemiBold Oblique').style=='Bold Italic'
+    win._debounce.stop();win._unsaved=False;win.close()
+
+def test_small_caps_use_the_same_baseline_and_width_in_layout_and_render(tmp_path):
+    from dataclasses import replace
+    from PIL import Image, ImageDraw
+    from crawl.render import _draw_text
+    from crawl.layout import Line
+    from crawl.look import TextStyle
+
+    p=Project(rows=[['Role','','McKay']])
+    style=TextStyle(size=80, small_caps=True)
+    p.look.name=style
+    runs=list(text.glyph_runs(style,'McKay'))
+    assert [(st.size,part) for st,part in runs]==[(80,'M'),(60,'C'),(80,'K'),(60,'AY')]
+    reduced=replace(style,size=60,small_caps=False)
+    assert text.width(style,'aa')==text.width(reduced,'AA')
+    def pixels(st,value):
+        image=Image.new('L',(256,120))
+        _draw_text(ImageDraw.Draw(image),text.font_for(st),st,Line(value,'name',0,0,'rs'),240,95,1,255)
+        return image.tobytes()
+    assert pixels(style,'aa')==pixels(reduced,'AA')
+    assert pixels(style,'AA')!=pixels(reduced,'AA')
+    path=tmp_path/'smallcaps.crawl.json'
+    p.save(str(path))
+    loaded=Project.load(str(path))
+    assert loaded.look.name.small_caps and loaded.rows[0][2]=='McKay'

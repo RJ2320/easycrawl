@@ -1,11 +1,13 @@
 """Review the client's changes before they go into the crawl."""
 from collections import Counter, defaultdict
+from copy import deepcopy
+from dataclasses import replace
 from difflib import SequenceMatcher
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QEvent, QEventLoop, QPoint
 from PySide6.QtGui import QColor, QGuiApplication
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QHBoxLayout, QHeaderView, QLabel, QPushButton,
-                               QTableWidget, QTableWidgetItem, QVBoxLayout, QSplitter, QWidget)
+                               QTableWidget, QTableWidgetItem, QVBoxLayout, QSplitter, QWidget, QApplication)
 
 from .. import changes as changes_mod
 from . import theme
@@ -19,18 +21,17 @@ def _lines(rows) -> str:
 
 def _heading(row):
     b, c, d = (list(row) + ["", "", ""])[:3]
-    return bool((c.strip() and c.strip().isupper() and not b.strip() and not d.strip())
-                or (b.strip() and b.strip().isupper() and not c.strip() and not d.strip()))
+    return bool(c.strip() and c.strip().isupper() and not b.strip() and not d.strip())
 
 
-def _section(rows, start, count):
+def _section(rows, start, count, headings):
     """Include the enclosing heading and section, or nearby rows without a heading."""
     start = min(max(start, 0), len(rows))
     end = min(len(rows), start + count)
     anchor = min(start, max(0, len(rows)-1))
-    heading = next((i for i in range(anchor, -1, -1) if _heading(rows[i])), None)
+    heading = next((i for i in range(anchor, -1, -1) if i in headings), None)
     left = heading if heading is not None else max(0, start-3)
-    right = next((i for i in range(max(end, anchor+1), len(rows)) if _heading(rows[i])), len(rows))
+    right = next((i for i in range(max(end, anchor+1), len(rows)) if i in headings), len(rows))
     if heading is None:
         right = min(right, max(end, start)+3)
     return left, right, changes_mod.row_text(rows[heading]) if heading is not None else "Nearby credits"
@@ -50,15 +51,34 @@ def revision_labels(changes,current,incoming,heading_rows=()):
         for i,row in enumerate(rows,1):
             if any(row):
                 positions[tuple(row)].append(i)
-    old_names,new_names=defaultdict(list),defaultdict(list)
-    for rows,names in ((current or [],old_names),(incoming or [],new_names)):
-        for i,row in enumerate(rows,1):
-            for name in row[2].splitlines():
-                if name.strip():
-                    names[name.strip()].append(i)
+    # A name can move between two separately reviewed cell replacements.
+    # Link those decisions using exact, unique values within the same column.
+    values_by_version=[]
+    for rows in (current or [],incoming or []):
+        positions=defaultdict(list)
+        for i,row in enumerate(rows):
+            for col,value in enumerate(row):
+                if value:
+                    positions[col,value].append(i)
+        values_by_version.append(positions)
+    old_cells,new_cells={},{}
+    for number,ch in enumerate(changes,1):
+        if ch.kind=="change" and len(ch.old)==len(ch.new)==1:
+            for col,(a,b) in enumerate(zip(ch.old[0],ch.new[0])):
+                if a!=b:
+                    old_cells[ch.start,col]=number
+                    new_cells[ch.sheet_row-1,col]=number
     incoming_text={changes_mod.row_text(r).casefold() for r in incoming or [] if any(r)}
     result=[]
     for change in changes:
+        if change.cell_edits:
+            source,dest=change.cell_edits
+            col=change.column
+            detail=change.describe()
+            if dest.old[0][col]:
+                detail+=f"\nPreviously at the destination: {dest.old[0][col]}"
+            result.append(("Move cell",detail))
+            continue
         if change.kind=="move":
             result.append(("Move credit",change.describe()))
             continue
@@ -90,20 +110,30 @@ def revision_labels(changes,current,incoming,heading_rows=()):
                     new=candidates[0]
                 else:
                     continue
-                if old[:2]==new[:2] and old[2]!=new[2]:
-                    for name in set(old[2].splitlines())-set(new[2].splitlines()):
-                        previous=old_names.get(name,[])
-                        revised=new_names.get(name,[])
-                        if len(previous)==len(revised)==1 and previous!=revised:
-                            labels.append("Name moved")
-                            details.append(f"{name} · current row {previous[0]} → incoming row {revised[0]}")
+                moved_columns=set()
+                if len(change.old)==len(change.new)==1:
+                    for col,(a,b) in enumerate(zip(old,new)):
+                        if a==b:
+                            continue
+                        for value in (a,b):
+                            previous,revised=(version.get((col,value),[]) for version in values_by_version)
+                            if len(previous)!=1 or len(revised)!=1 or previous==revised:
+                                continue
+                            source=old_cells.get((previous[0],col))
+                            destination=new_cells.get((revised[0],col))
+                            if not (source and destination) or source==destination:
+                                continue
+                            letter="BCD"[col]
+                            labels.append("Clear cell" if not b else "Replace cell" if a else "Fill cell")
+                            details.append(f"{value}: {letter}{previous[0]+1} → {letter}{revised[0]+1} (changes {source} and {destination}).")
+                            moved_columns.add(col)
                 before=[s for cell in old for s in cell.splitlines() if s]
                 after=[s for cell in new for s in cell.splitlines() if s]
                 if before!=after and Counter(before)==Counter(after):
                     labels.append("Names reordered")
                 else:
-                    for a,b in zip(old,new):
-                        if a!=b and a and b:
+                    for col,(a,b) in enumerate(zip(old,new)):
+                        if col not in moved_columns and a!=b and a and b:
                             if a.casefold()==b.casefold():
                                 labels.append("Capitalization")
                             elif not _heading(old) and SequenceMatcher(None,a.casefold(),b.casefold()).ratio()>=0.66:
@@ -122,10 +152,25 @@ class ChangeDialog(QDialog):
     def __init__(self, changes, sheet_name: str, parent=None, current_rows=None, incoming_rows=None, authoritative=False):
         super().__init__(parent)
         self.changes = list(changes)
+        self.single_review = False
+        self.rejected_rows = set()
+        self.selected_rows = set()
+        self._source_rows = incoming_rows
+        self._preview_worker = None
+        self._preview_pending = False
+        self._preview_build = None
+        self._displayed_decisions = frozenset()
+        self._displayed_edits = []
+        self._building_decisions = frozenset()
+        self._closing = False
+        self.review_preview = None
         self.current_rows = [tuple(r) for r in current_rows] if current_rows is not None else None
         self.incoming_rows = [tuple(r) for r in incoming_rows] if incoming_rows is not None else None
         editor=getattr(parent,'sheet_editor',None)
         headings={row for row,kind in editor.table.row_kinds.items() if kind=='Heading'} if editor else set()
+        self.current_headings=headings if editor else {i for i,r in enumerate(self.current_rows or []) if _heading(r)}
+        marked={self.current_rows[i] for i in self.current_headings if self.current_rows and i<len(self.current_rows)}
+        self.incoming_headings={i for i,r in enumerate(self.incoming_rows or []) if _heading(r) or r in marked}
         self.labels=revision_labels(self.changes,self.current_rows,self.incoming_rows,headings)
         self.setWindowTitle("Update from revised sheet")
         self.resize(1200, 780)
@@ -143,7 +188,7 @@ class ChangeDialog(QDialog):
         hint.setWordWrap(True)
 
         self.table = QTableWidget(len(self.changes), 4)
-        self.table.setHorizontalHeaderLabels(["Use incoming", "Current location", "Current credits", "Incoming spreadsheet"])
+        self.table.setHorizontalHeaderLabels(["Use incoming", "Location", "Current credits", "From revised sheet"])
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -170,6 +215,19 @@ class ChangeDialog(QDialog):
             row_item = QTableWidgetItem(where if change.kind != "add" else (f"after row {change.start}" if change.start else "at beginning"))
             old = QTableWidgetItem(_lines(change.old) if change.old else "—")
             new = QTableWidgetItem(_lines(change.new) if change.new else "—")
+            if change.kind=="change" and len(change.old)==len(change.new)==1:
+                cols=[c for c in range(3) if change.old[0][c]!=change.new[0][c]]
+                if len(cols)==1:
+                    col=cols[0]
+                    row_item.setText(f"{'BCD'[col]}{change.start+1}")
+                    old.setText(change.old[0][col] or "—")
+                    new.setText(change.new[0][col] or "—")
+            if change.cell_edits:
+                letter="BCD"[change.column]
+                row_item.setText(f"{letter}{change.start+1} → {letter}{change.sheet_row}")
+                value=change.old[0][change.column]
+                old.setText(f"{letter}{change.start+1} · {value}")
+                new.setText(f"{letter}{change.sheet_row} · {value}")
             if change.kind == "remove":
                 old.setForeground(QColor(theme.ERROR))
             if change.kind == "add":
@@ -216,6 +274,15 @@ class ChangeDialog(QDialog):
         navigation.addWidget(self.next_button)
         navigation.addStretch(1)
         navigation.addWidget(self.choice_button)
+        self.apply_one=QPushButton("Apply change")
+        self.apply_one.setToolTip("Apply this change and advance to the next pending item. Finish review saves the applied changes together.")
+        self.apply_one.clicked.connect(self._apply_one)
+        self.apply_one.setVisible(parent is not None and hasattr(parent,"project") and incoming_rows is not None)
+        self.reject_one=QPushButton("Reject change")
+        self.reject_one.setVisible(parent is not None and hasattr(parent,"project") and incoming_rows is not None)
+        self.reject_one.clicked.connect(self._reject_one)
+        navigation.addWidget(self.reject_one)
+        navigation.addWidget(self.apply_one)
         self.decision_summary = QLabel()
         self.decision_summary.setWordWrap(True)
 
@@ -247,7 +314,9 @@ class ChangeDialog(QDialog):
         layout.addWidget(self.table, 2)
         layout.addWidget(self.detail_title)
         layout.addWidget(self.detail_note)
-        layout.addWidget(detail_panels, 3)
+        layout.addWidget(detail_panels,3)
+        self.bulk_controls=(all_button,none_button,self.choice_button)
+        self.hint=hint
         layout.addLayout(navigation)
         layout.addWidget(self.decision_summary)
         layout.addLayout(buttons)
@@ -256,9 +325,31 @@ class ChangeDialog(QDialog):
         if self.changes:
             self.table.setCurrentCell(0,0)
 
-    def _sync(self, *_):
+    def _sync(self, item=None):
+        if item is not None and item.column()==0:
+            if item.checkState()==Qt.Checked:
+                self.rejected_rows.discard(item.row())
+                self.selected_rows.add(item.row())
+            else:
+                self.rejected_rows.add(item.row())
+                self.selected_rows.discard(item.row())
+        self.table.blockSignals(True)
         for i, change in enumerate(self.changes):
             change.accepted = self.table.item(i, 0).checkState() == Qt.Checked
+            state=""
+            if i in self.rejected_rows:
+                state="Rejected"
+            elif self.single_review:
+                state="Applied" if change.accepted else "Pending"
+            elif i in self.selected_rows:
+                state="Selected"
+            label=self.labels[i][0]+("  · review your edit" if change.conflict else "")
+            self.table.item(i,0).setText(f"{state} · {label}" if state else label)
+            color=QColor(theme.ERROR if state=="Rejected" else "#39875c")
+            color.setAlpha(66 if state in ("Selected","Applied","Rejected") else 0)
+            for col in range(self.table.columnCount()):
+                self.table.item(i,col).setBackground(color)
+        self.table.blockSignals(False)
         n = sum(c.accepted for c in self.changes)
         self.apply_button.setText(f"Apply {n} change{'s' if n != 1 else ''}")
         if not n:
@@ -266,10 +357,242 @@ class ChangeDialog(QDialog):
         self.decision_summary.setText(
             f"{n} selected · {len(self.changes)-n} skipped. Finishing makes this spreadsheet the reference for future comparisons, "
             "including skipped changes. Cancel leaves the reference unchanged.")
+        if self.single_review:
+            self.apply_button.setText(f"Finish review · {n} applied")
+            self.decision_summary.setText(f"{n} applied · {len(self.rejected_rows)} rejected · {len(self.changes)-n-len(self.rejected_rows)} pending. Finish keeps the applied changes.")
+            self._request_preview()
         self._show_detail()
         # Applying nothing still records that this revision was reviewed.
         self.apply_button.setToolTip("" if n else "Nothing ticked: the crawl stays as it is, and these "
                                                   "differences won't be offered again.")
+
+    def _attach_viewer(self):
+        if self.review_preview is not None:
+            return
+        from .widgets import PreviewPanel
+        window=self.parent()
+        window._restore_panel_layout()
+        stack=window.preview_stack
+        self._previous_view=stack.currentWidget()
+        window.preview.play.setChecked(False)
+        self.review_preview=PreviewPanel(stack)
+        self.review_preview.still_button.clicked.connect(lambda: window.export_still(self._preview_build,self.review_preview))
+        self.review_preview.heading.setText("Revision preview")
+        self.review_preview.expand_button.hide()
+        for original,review in zip(window.preview.guide_actions,self.review_preview.guide_actions):
+            review.setChecked(original.isChecked())
+        stack.addWidget(self.review_preview)
+        stack.setCurrentWidget(self.review_preview)
+
+    def exec(self):
+        window=self.parent()
+        if not hasattr(window,"preview_stack"):
+            return super().exec()
+        self._attach_viewer()
+        self._request_preview()
+        window._revision_dialog=self
+        loop=QEventLoop(self)
+        self.finished.connect(loop.quit)
+        app=QApplication.instance()
+        app.installEventFilter(self)
+        try:
+            self.show()
+            screen=window.screen().availableGeometry()
+            left=window.mapToGlobal(QPoint(0,0))
+            viewer=window.preview_stack.mapToGlobal(QPoint(0,0))
+            self.resize(min(screen.width(),max(620,viewer.x()-left.x()-12)),min(760,screen.height()-60))
+            self.move(max(screen.left(),min(left.x(),screen.right()-self.width()+1)),
+                      max(screen.top(),min(left.y(),screen.bottom()-self.height()-40)))
+            self.raise_()
+            loop.exec()
+        finally:
+            app.removeEventFilter(self)
+            window._revision_dialog=None
+        return self.result()
+
+    def eventFilter(self,obj,event):
+        # Keep the reviewed sheet stable while allowing the main viewer's transport.
+        if event.type() in (QEvent.MouseButtonPress,QEvent.MouseButtonRelease,QEvent.MouseButtonDblClick,
+                            QEvent.KeyPress,QEvent.KeyRelease,QEvent.Shortcut,QEvent.Drop,QEvent.Wheel,
+                            QEvent.TouchBegin,QEvent.ContextMenu):
+            node=obj
+            while node is not None:
+                if node is self or node is self.review_preview:
+                    break
+                if node is self.parent():
+                    return True
+                node=node.parent()
+        return super().eventFilter(obj,event)
+
+    def _start_single_review(self):
+        if self.single_review:
+            return
+        self.single_review=True
+        self._attach_viewer()
+        self.hint.setText("Apply or reject each change to advance. Click a reviewed item to reconsider it. Finish review saves the applied changes.")
+        for button in self.bulk_controls:
+            button.hide()
+        self.table.horizontalHeaderItem(0).setText("Decision")
+        self.table.blockSignals(True)
+        for i in range(len(self.changes)):
+            self.table.item(i,0).setCheckState(Qt.Unchecked)
+        self.table.blockSignals(False)
+        self.apply_one.setDefault(True)
+
+    def _apply_one(self):
+        row=self.table.currentRow()
+        if row<0:
+            return
+        self._start_single_review()
+        self.table.item(row,0).setCheckState(Qt.Checked)
+        self._advance_pending(row)
+
+    def _reject_one(self):
+        row=self.table.currentRow()
+        if row<0:
+            return
+        self._start_single_review()
+        item=self.table.item(row,0)
+        if item.checkState()==Qt.Checked:
+            item.setCheckState(Qt.Unchecked)
+        else:
+            self.rejected_rows.add(row)
+            self._sync()
+        self._advance_pending(row)
+
+    def _advance_pending(self,row):
+        for offset in range(1,len(self.changes)):
+            next_row=(row+offset) % len(self.changes)
+            if not self.changes[next_row].accepted and next_row not in self.rejected_rows:
+                self.table.setCurrentCell(next_row,0)
+                return
+        self.apply_button.setFocus()
+        self.apply_button.setDefault(True)
+
+    def _request_preview(self):
+        from .. import project as proj
+        from .worker import RebuildWorker
+        decisions=frozenset(i for i,ch in enumerate(self.changes) if self.single_review and ch.accepted)
+        if self._preview_worker is not None:
+            self._preview_pending=decisions!=self._building_decisions
+            return
+        if self._preview_build is not None and decisions==self._displayed_decisions:
+            self.review_preview.still_button.setEnabled(True)
+            self.review_preview.view.set_busy(False)
+            return
+        self._building_decisions=decisions
+        self.review_preview.still_button.setEnabled(False)
+        self.review_preview.play.setChecked(False)
+        self.review_preview.view.set_busy(True)
+        project=deepcopy(self.parent().project)
+        rows=self.current_rows
+        if self.single_review:
+            rows,_=changes_mod.merge_project_rows(project,rows,self._source_rows,self.accepted_changes())
+        project.rows=rows
+        crawl=proj.crawl_from_rows(project,rows)
+        if not crawl.groups:
+            self._preview_build=None
+            self.review_preview.view.review_boxes=[]
+            self.review_preview.clear()
+            self.review_preview.view.set_busy(False)
+            return
+        worker=RebuildWorker(project,crawl,self)
+        self._preview_worker=worker
+        worker.done.connect(self._preview_ready)
+        worker.failed.connect(self._preview_failed)
+        worker.finished.connect(self._preview_finished)
+        worker.start()
+
+    def _preview_ready(self,build,image):
+        if self._closing or (self._preview_pending and self._preview_build is not None):
+            return
+        from ..timing import frames_to_tc
+        project=self.parent().project
+        look,t,solution=project.look,project.timing,build.solution
+        self.review_preview.load(image,image.width/look.width,look.width,look.height,solution.speed,
+                                 t.head_hold,solution.total_frames,t.fps,build.layout.panels,lambda f:frames_to_tc(f,t.fps))
+        self.review_preview.view.set_busy(False)
+        from ..layout_checks import regions
+        self._review_regions=regions(build.layout,look)
+        self.review_preview.view.centre_x=look.center_x
+        self.review_preview.slider.set_markers(self.parent()._section_markers(build))
+        self._preview_build=build
+        self._displayed_decisions=self._building_decisions
+        self._displayed_edits=changes_mod.row_edits(
+            [replace(self.changes[i],accepted=True) for i in sorted(self._displayed_decisions)])
+        self.review_preview.view.set_busy(self._preview_pending)
+        self.review_preview.still_button.setEnabled(not self._preview_pending)
+        self._seek_review_row()
+
+    def _preview_failed(self,message):
+        if not self._closing and not self._preview_pending:
+            self._preview_build=None
+            self.review_preview.view.review_boxes=[]
+            self.review_preview.clear()
+            self.review_preview.view.set_busy(False)
+            self.decision_summary.setText(message.splitlines()[0])
+
+    def _preview_finished(self):
+        self._preview_worker.deleteLater()
+        self._preview_worker=None
+        if self._preview_pending and not self._closing:
+            self._preview_pending=False
+            self._request_preview()
+
+    def _seek_review_row(self):
+        index=self.table.currentRow()
+        if self._preview_build is None or index<0:
+            return
+        change=self.changes[index]
+        target=change.start
+        offset=0
+        # While the next strip renders, navigate the strip actually on screen.
+        rendered=index in self._displayed_decisions
+        for edit in self._displayed_edits:
+            if rendered and change.new and edit.new and edit.sheet_row==change.sheet_row:
+                target=edit.start+offset
+                break
+            shift=len(edit.new)-len(edit.old)
+            if edit.end<=change.start:
+                target+=shift
+            offset+=shift
+        build=self._preview_build
+        positions=build.layout.row_positions
+        if positions:
+            row=min(positions,key=lambda r:abs(r-(target+1)))
+            columns=set()
+            if change.cell_edits:
+                columns.add(change.column)
+            elif change.kind=="change" and len(change.old)==len(change.new)==1:
+                columns={i for i,(old,new) in enumerate(zip(change.old[0],change.new[0])) if old!=new}
+            absent=(change.kind=="add" and not rendered) or (change.kind=="remove" and rendered)
+            span=max(1,len(change.new if rendered else change.old))
+            boxes=[r.box for r in self._review_regions
+                   if not absent and target+1<=r.row<=target+span and (not columns or r.column in columns)]
+            self.review_preview.view.review_boxes=boxes
+            location=self.table.item(index,1).text()
+            caption=f"Revision preview  |  {location}"
+            if absent:
+                caption+="  |  Insertion point" if change.kind=="add" else "  |  Credit removed"
+            elif not boxes:
+                caption+="  |  No visible credit at this location"
+            self.review_preview.heading.setText(caption)
+            self.review_preview.view.update()
+            self.review_preview.play.setChecked(False)
+            self.review_preview.slider.setValue(self.parent()._row_frame(build,(boxes[0][1]+boxes[0][3])/2 if boxes else positions[row]))
+
+    def done(self,result):
+        self._closing=True
+        if self._preview_worker is not None:
+            self._preview_worker.wait()
+        if self.review_preview is not None:
+            self.review_preview.play.setChecked(False)
+            stack=self.parent().preview_stack
+            stack.setCurrentWidget(self._previous_view)
+            stack.removeWidget(self.review_preview)
+            self.review_preview.deleteLater()
+            self.review_preview=None
+        super().done(result)
 
     def _step(self, direction):
         if self.changes:
@@ -286,8 +609,13 @@ class ChangeDialog(QDialog):
         if not 0 <= row < len(self.changes):
             return
         change = self.changes[row]
-        outcome = ({"move":"Move to incoming position", "add":"Add these rows", "remove":"Remove these rows", "change":"Replace with incoming cells"}[change.kind]
-                   if change.accepted else "Keep current credits; skip this change")
+        if self.single_review:
+            self.apply_one.setText("Applied" if change.accepted else "Apply change")
+            self.apply_one.setEnabled(not change.accepted)
+            self.reject_one.setEnabled(row not in self.rejected_rows)
+        self._seek_review_row()
+        outcome = ({"cell_move":"Move the selected cell", "move":"Move to incoming position", "add":"Add these rows", "remove":"Remove these rows", "change":"Replace with incoming cells"}[change.kind]
+                   if change.accepted else ("Pending" if self.single_review and row not in self.rejected_rows else "Keep current credits; skip this change"))
         self.detail_title.setText(f"Change {row+1} of {len(self.changes)} · {self.labels[row][0]} · {outcome}")
         self.choice_button.setText("Keep current instead" if change.accepted else "Use incoming change")
         self.detail_note.setText(("Both versions changed these rows. Using incoming will replace your local edit. " if change.conflict else "") +
@@ -326,11 +654,11 @@ class ChangeDialog(QDialog):
     def _show_context(self, change):
         current, incoming = self.current_rows, self.incoming_rows
         new_start = change.sheet_row-1 if change.sheet_row else _incoming_boundary(current, incoming, change.start)
-        a, b, current_label = _section(current, change.start, len(change.old))
-        c, d, incoming_label = _section(incoming, new_start, len(change.new))
+        a, b, current_label = _section(current, change.start, len(change.old), self.current_headings)
+        c, d, incoming_label = _section(incoming, new_start, len(change.new), self.incoming_headings)
         self.detail_title.setText(self.detail_title.text() + "\n" + current_label +
                                   (" → " + incoming_label if current_label != incoming_label else ""))
-        self.detail_note.setText(self.detail_note.text() + " Unhighlighted rows provide section context; only the selected change is applied.")
+        self.detail_note.setText(self.detail_note.text() + " Unhighlighted rows show the surrounding section.")
         pairs = []
         for tag, i, j, k, l in SequenceMatcher(None, current[a:b], incoming[c:d], autojunk=False).get_opcodes():
             for offset in range(max(j-i, l-k)):
@@ -352,7 +680,7 @@ class ChangeDialog(QDialog):
                     value = rows[index][column] if index is not None else ""
                     item = QTableWidgetItem(value or "—")
                     item.setTextAlignment(Qt.AlignLeft | Qt.AlignTop)
-                    if index is not None and _heading(rows[index]):
+                    if index in (self.current_headings if table is self.current_cells else self.incoming_headings):
                         font = item.font(); font.setBold(True); item.setFont(font)
                     differs = index is None or other_index is None or value != other_rows[other_index][column]
                     if selected and differs:
@@ -370,6 +698,9 @@ class ChangeDialog(QDialog):
                 table.scrollToItem(table.item(focus[0], 0), QAbstractItemView.PositionAtCenter)
 
     def _set_all(self, on: bool):
+        indices=set(range(len(self.changes)))
+        self.selected_rows=indices if on else set()
+        self.rejected_rows=set() if on else indices
         self.table.blockSignals(True)
         for i in range(self.table.rowCount()):
             self.table.item(i, 0).setCheckState(Qt.Checked if on else Qt.Unchecked)

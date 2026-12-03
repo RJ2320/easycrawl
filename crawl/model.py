@@ -66,6 +66,7 @@ class Logo:
     black: float = 0.0      # levels: this input level becomes black (0..1)…
     white: float = 1.0      # …and this one full brightness
     mode: str = "original"
+    crop: Optional[tuple] = None
 
 
 @dataclass

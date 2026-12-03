@@ -53,6 +53,7 @@ class LogoCanvas(FrameView):
         self.setFocus()
         logo = self.logo_at(event.position())
         toggle = bool(event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier | Qt.MetaModifier))
+        already_selected = logo is not None and logo.label in self.selection
         if logo:
             if toggle:
                 self.selection.symmetric_difference_update({logo.label})
@@ -63,7 +64,9 @@ class LogoCanvas(FrameView):
         self.set_selection(self.selection)
         self.selection_changed.emit(set(self.selection))
         self._drag = (0, 0)
-        self._press = event.position() if logo and logo.label in self.selection else None
+        self._press = event.position() if already_selected and not toggle else None
+        self._drag_started = False
+        self._guides = []
 
     def mouseReleaseEvent(self, event):
         if self._press is None:

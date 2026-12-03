@@ -28,7 +28,7 @@ def regions(layout, look):
         width = text.width(style, line.text)
         x = line.x - (width / 2 if line.anchor[0] == 'm' else width if line.anchor[0] == 'r' else 0)
         boxes = []
-        for st, value in text.runs(style, line.text):
+        for st, value in text.glyph_runs(style, line.text):
             font = text.font_for(st)
             if st.tracking:
                 for char, advance in zip(value, text.advances(st, value)):

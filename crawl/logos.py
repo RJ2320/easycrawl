@@ -76,11 +76,17 @@ def _ink_box(path: str, mtime: float, invert: bool, black: int) -> Optional[Box]
     return (int(xs[0]), int(ys[0]), int(xs[-1]) + 1, int(ys[-1]) + 1)
 
 
-def ink_box(path: Optional[str], invert: bool = False, black: float = 0.0) -> Optional[Box]:
+def ink_box(path: Optional[str], invert: bool = False, black: float = 0.0, crop=None) -> Optional[Box]:
     """The artwork's bounding box as it will be drawn, or None if the file can't be read."""
     if not path:
         return None
     try:
+        if crop:
+            with Image.open(path) as image:
+                w,h=image.size
+            left,top,right,bottom=(int(value) for value in crop)
+            left,top=max(0,min(w-1,left)),max(0,min(h-1,top))
+            return (left,top,max(left+1,min(w,right)),max(top+1,min(h,bottom)))
         return _ink_box(path, os.path.getmtime(path), bool(invert), int(round(black * 255)))
     except Exception:
         return None
@@ -104,8 +110,8 @@ def auto_black(path: Optional[str], invert: bool = False) -> float:
     return min(0.6, (level + 6) / 255)       # a little headroom for compression noise
 
 
-def aspect(path: Optional[str], invert: bool = False, black: float = 0.0) -> float:
-    box = ink_box(path, invert, black)
+def aspect(path: Optional[str], invert: bool = False, black: float = 0.0, crop=None) -> float:
+    box = ink_box(path, invert, black, crop)
     if box is None:
         return PLACEHOLDER_ASPECT
     l, t, r, b = box
@@ -120,9 +126,9 @@ def balanced_height(base_height: float, logo_aspect: float, balance: float) -> f
 
 
 def size(path: Optional[str], base_height: float, balance: float, scale: float = 1.0,
-         invert: bool = False, black: float = 0.0) -> Tuple[int, int]:
+         invert: bool = False, black: float = 0.0, crop=None) -> Tuple[int, int]:
     """(width, height) in px for a logo slot."""
-    r = aspect(path, invert, black)
+    r = aspect(path, invert, black, crop)
     h = balanced_height(base_height, r, balance if path and ink_box(path, invert, black) else 0.0) * scale
     h = max(1, int(round(h)))
     return max(1, int(round(h * r))), h

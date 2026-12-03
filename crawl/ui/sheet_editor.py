@@ -78,6 +78,7 @@ class SheetEditor(QWidget):
         self._loading = False
         self._band_rows = set()
         self._undo, self._redo = [], []
+        self.history_scope = "Credits"
         self._last_state = None
 
         self.table = ArrangementTable(project)
@@ -238,6 +239,7 @@ class SheetEditor(QWidget):
         self.table.paste_requested.connect(self.paste)
         self.clear_errors('')
         self._sync_empty()
+        self._last_state = self._state()
 
     # ---- rows in and out -----------------------------------------------------
 
@@ -283,7 +285,7 @@ class SheetEditor(QWidget):
         self.table.resizeRowToContents(row)
         self._changed(touched_rows={row})
 
-    def _changed(self, *_, touched_rows=None):
+    def _changed(self, *_, touched_rows=None, history_scope=None):
         """The credits changed. `touched_rows` set = content only (row numbers
         still line up, so other findings stay); None = structure changed."""
         if touched_rows is None:
@@ -294,7 +296,7 @@ class SheetEditor(QWidget):
         self.refresh_row_types()
         self.table.sync_centered_rows()
         self._sync_empty()
-        self.commit_undo()
+        self.commit_undo(history_scope)
         self.table.viewport().update()
         self._selection_changed()
         self.changed.emit()
@@ -311,33 +313,33 @@ class SheetEditor(QWidget):
         return json.dumps([self.rows(), p.arrangements, p.overrides, p.logos, p.logo_settings,
                            p.dismissed, p.import_notes, p.base_rows, self.table.change_marks, p.music_blocks, p.hidden_rows, p.base_hidden_rows, p.cell_formats, p.spacer_rows])
 
-    def commit_undo(self):
+    def commit_undo(self, scope=None):
         """Record a step if anything undoable changed since the last one."""
         state = self._state()
         if self._last_state is None:
             self._last_state = state
         elif state != self._last_state:
-            self._undo.append(self._last_state)
+            self._undo.append((scope or self.history_scope, self._last_state))
             del self._undo[:-UNDO_LIMIT]
             self._redo.clear()
             self._last_state = state
             self.history_changed.emit()
 
     def can_undo(self):
-        return bool(self._undo)
+        return bool(self._undo and self._undo[-1][0] == self.history_scope)
 
     def can_redo(self):
-        return bool(self._redo)
+        return bool(self._redo and self._redo[-1][0] == self.history_scope)
 
     def undo(self):
-        if self._undo:
-            self._redo.append(self._last_state)
-            self._restore(self._undo.pop())
+        if self.can_undo():
+            self._redo.append((self.history_scope, self._last_state))
+            self._restore(self._undo.pop()[1])
 
     def redo(self):
-        if self._redo:
-            self._undo.append(self._last_state)
-            self._restore(self._redo.pop())
+        if self.can_redo():
+            self._undo.append((self.history_scope, self._last_state))
+            self._restore(self._redo.pop()[1])
 
     def _restore(self, state):
         rows, arrangements_, overrides, logos, logo_settings, dismissed, notes, base_rows, marks, music_blocks, hidden_rows, base_hidden_rows, cell_formats, spacer_rows = json.loads(state)
@@ -1778,52 +1780,12 @@ class SheetEditor(QWidget):
         rows; the changed rows are marked for review; `new_rows` becomes the
         snapshot the next revision is compared against.
         """
-        from .. import changes
-        moved_formats = {c.sheet_row: [dict(item) for item in self.project.cell_formats
-                                       if item['start'] <= c.start <= item['end']]
-                         for c in accepted if c.accepted and c.kind == 'move'}
-        rows, shifts, marks = changes.apply(self.rows(), accepted)
-        self.table.change_marks[:] = []
-        for ranges in (self.project.arrangements, self.project.overrides, self.project.cell_formats, self.project.import_notes, self.project.music_blocks):
-            changes.replay(ranges, shifts)
-        for shift in shifts:
-            arrangements.delete_rows(self.project.spacer_rows,shift.removed)
-            for k in range(shift.inserted):
-                ingest.insert_hidden_row(self.project.spacer_rows,shift.inserted_at+k)
-        # What each marked row used to say, for its tooltip.
-        ordered = changes.row_edits(accepted)
-        with_new = [c for c in ordered if c.new]
-        for (destination,_),change in zip(marks,with_new):
-            if change.insert_at is None or change.sheet_row not in moved_formats:
-                continue
-            # Manual cell styles travel with the credit; adjacent section ranges
-            # keep their normal insert/delete behavior.
-            kept=[]
-            for item in self.project.cell_formats:
-                if not item['start'] <= destination <= item['end']:
-                    kept.append(item)
-                    continue
-                if item['start'] < destination:
-                    kept.append(dict(item,end=destination-1))
-                if destination < item['end']:
-                    kept.append(dict(item,start=destination+1))
-            kept.extend(dict(item,start=destination,end=destination) for item in moved_formats[change.sheet_row])
-            self.project.cell_formats[:]=kept
-        self.table.change_marks[:] = [
-            dict(start=a, end=b, was=' / '.join(changes.row_text(r) for r in c.old) if c.old else '')
-            for (a, b), c in zip(marks, with_new)]
-        # Import notes from the revised sheet apply to the rows that came from it.
-        for note in notes:
-            for (a, b), c in zip(marks, with_new):
-                if c.sheet_row - 1 <= note['start'] < c.sheet_row - 1 + len(c.new):
-                    at = a + note['start'] - (c.sheet_row - 1)
-                    self.project.import_notes.append(dict(start=at, end=at, message=note['message']))
-        self.project.base_rows = [list(r) for r in new_rows]
-        self.project.hidden_rows[:] = ingest.map_hidden_rows(new_rows, rows)
-        self.project.base_hidden_rows[:] = ingest.hidden_ranges(new_rows)
+        from ..changes import merge_project_rows
+        rows,marks=merge_project_rows(self.project,self.rows(),new_rows,accepted,notes)
+        self.table.change_marks[:]=marks
         self._fill(rows)
         self._sync_changes_chip()
-        self._changed()
+        self._changed(history_scope="Credits")
 
     def clear_change_marks(self):
         if self.table.change_marks:

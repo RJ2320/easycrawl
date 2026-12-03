@@ -221,6 +221,7 @@ def test_window_settles_import_without_asking_when_obvious(app, tmp_path):
     win.project.source_url = ""
     win._sync_google()
     assert not win.refresh_action.isEnabled() and not win._watch_timer.isActive()
+    assert win.sheet_refresh_button.isHidden()
     win.close()
 
 
@@ -238,6 +239,12 @@ def test_reopened_google_project_retains_link_and_enables_watch(app,tmp_path,mon
     window.open_project(str(path))
     assert window.project.source_url==gsheets.canonical(LINK)
     assert window.refresh_action.isEnabled() and window.watch_action.isEnabled()
+    assert not window.sheet_refresh_button.isHidden()
+    assert window.sheet_refresh_button.defaultAction() is window.refresh_action
+    calls=[]
+    monkeypatch.setattr(window,'_fetch_google',lambda manual:calls.append(manual))
+    window.sheet_refresh_button.click()
+    assert calls==[True]
     assert window._watch_timer.isActive()
     window.new_blank()
     assert not window.project.source_url

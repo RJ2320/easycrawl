@@ -38,6 +38,9 @@ class Change:
     accepted: bool = True
     insert_at: Optional[int] = None  # move destination in the original current rows
 
+    cell_edits: Tuple["Change", ...] = ()  # source clear and destination write for a cell move
+    column: int = -1
+
     @property
     def capitalization_only(self):
         return bool(self.old and len(self.old)==len(self.new) and self.old!=self.new
@@ -46,6 +49,9 @@ class Change:
 
     def describe(self) -> str:
         where = f"row {self.start + 1}" if self.end - self.start <= 1 else f"rows {self.start + 1}–{self.end}"
+        if self.cell_edits:
+            letter="BCD"[self.column]
+            return f"Move {self.old[0][self.column]} from {letter}{self.start+1} to {letter}{self.sheet_row}"
         if self.kind == "move":
             return f"Move {row_text(self.old[0])} from current row {self.start+1} to incoming row {self.sheet_row}"
         if self.kind == "add":
@@ -140,7 +146,7 @@ def diff(base: Optional[Sequence], current: Sequence, new: Sequence) -> List[Cha
             continue
         kind = "add" if not old_rows else "remove" if not new_rows else "change"
         changes.append(Change(kind, start, end, old_rows, new_rows, conflict, n1 + 1 if new_rows else 0))
-    return _pair_moves(changes,current,new)
+    return _pair_cell_moves(_pair_moves(changes,current,new),current,new)
 
 
 def source_diff(current: Sequence, incoming: Sequence, protected_logos=()) -> List[Change]:
@@ -171,7 +177,7 @@ def source_diff(current: Sequence, incoming: Sequence, protected_logos=()) -> Li
             old, new = current[a:b], incoming[c:d]
             kind = 'add' if not old else 'remove' if not new else 'change'
             result.append(Change(kind,a,b,old,new,False,c+1 if new else 0))
-    return _pair_moves(result,current,incoming)
+    return _pair_cell_moves(_pair_moves(result,current,incoming),current,incoming)
 
 
 def _pair_moves(changes,current,incoming):
@@ -211,17 +217,65 @@ def _pair_moves(changes,current,incoming):
     return result
 
 
+def _pair_cell_moves(changes,current,incoming):
+    """Link exact values moving within one column, leaving the rest of each row alone."""
+    sources,destinations={},{}
+    candidates={}
+    for i,ch in enumerate(changes):
+        if ch.conflict or ch.kind!="change" or len(ch.old)!=1 or len(ch.new)!=1:
+            continue
+        cols=[c for c,(a,b) in enumerate(zip(ch.old[0],ch.new[0])) if a!=b]
+        if len(cols)!=1:
+            continue
+        col=cols[0]
+        candidates[i]=col
+        sources[col,ch.old[0][col]]=i
+        destinations[col,ch.new[0][col]]=i
+    old_counts=Counter((c,v) for row in current for c,v in enumerate(row) if v)
+    new_counts=Counter((c,v) for row in incoming for c,v in enumerate(row) if v)
+    links={i:destinations[key] for key,i in sources.items() if key in destinations
+           and old_counts[key]==new_counts[key]==1}
+    if not links:
+        return changes
+    arrivals=set(links.values())
+    result=[]
+    for i,ch in enumerate(changes):
+        if i in links:
+            col=candidates[i]
+            dest=changes[links[i]]
+            cleared=list(ch.old[0])
+            cleared[col]=""
+            parts=(replace(ch,new=[tuple(cleared)]),dest)
+            result.append(Change("cell_move",ch.start,ch.end,ch.old,dest.new,
+                                 sheet_row=dest.sheet_row,cell_edits=parts,column=col))
+        # The incoming replacement at the source may be a completely new name.
+        if i not in arrivals and (i not in links or ch.new[0][candidates[i]]):
+            result.append(ch)
+    return result
+
+
 def row_edits(changes):
     """Expand accepted review decisions into ordered source-coordinate edits."""
     edits=[]
+    clears,writes={},{}
     for change in changes:
         if not change.accepted:
             continue
-        if change.kind=="move":
+        if change.cell_edits:
+            source,destination=change.cell_edits
+            clears[source.start]=source
+            writes[destination.start]=destination
+        elif change.kind=="change" and len(change.old)==len(change.new)==1:
+            writes[change.start]=change
+        elif change.kind=="move":
             edits.append(replace(change,kind="remove",new=[]))
             edits.append(replace(change,kind="add",start=change.insert_at,end=change.insert_at,old=[]))
         else:
             edits.append(change)
+    # Several moves can form a swap or chain. At a shared cell the incoming
+    # value wins over clearing its previous occupant, regardless of check order.
+    clears.update(writes)
+    edits.extend(clears.values())
     return sorted(edits,key=lambda c:(c.start,c.end,c.sheet_row))
 
 
@@ -274,7 +328,7 @@ def summary(changes: Sequence[Change]) -> str:
     """Counts in a sentence: '3 changed, 2 added, 1 removed (1 also edited here)'."""
     counts = {"change": 0, "add": 0, "remove": 0, "move": 0}
     for c in changes:
-        counts[c.kind] += 1
+        counts["move" if c.cell_edits else c.kind] += 1
     parts = [f"{counts['change']} changed", f"{counts['add']} added", f"{counts['remove']} removed", f"{counts['move']} moved"]
     text = ", ".join(p for p in parts if not p.startswith("0 ")) or "no differences"
     conflicts = sum(c.conflict for c in changes)
@@ -288,3 +342,50 @@ def report(changes: Sequence[Change], title: str = "Credit changes") -> str:
     lines = [title, summary(changes), ""]
     lines += [("  " if c.accepted else "  (not applied) ") + c.describe() for c in changes]
     return "\n".join(lines) + "\n"
+
+
+def merge_project_rows(project,current,new_rows,accepted,notes=()):
+    """Apply reviewed source rows and remap the project's row-based formatting."""
+    from . import arrangements, ingest
+    moved_formats = {c.sheet_row: [dict(item) for item in project.cell_formats
+                                   if item['start'] <= c.start <= item['end']]
+                     for c in accepted if c.accepted and c.kind == 'move'}
+    rows, shifts, marks = apply(current, accepted)
+    for ranges in (project.arrangements, project.overrides, project.cell_formats, project.import_notes, project.music_blocks):
+        replay(ranges, shifts)
+    for shift in shifts:
+        arrangements.delete_rows(project.spacer_rows,shift.removed)
+        for k in range(shift.inserted):
+            ingest.insert_hidden_row(project.spacer_rows,shift.inserted_at+k)
+    # What each marked row used to say, for its tooltip.
+    ordered = row_edits(accepted)
+    with_new = [c for c in ordered if c.new]
+    for (destination,_),change in zip(marks,with_new):
+        if change.insert_at is None or change.sheet_row not in moved_formats:
+            continue
+        # Manual cell styles travel with the credit; adjacent section ranges
+        # keep their normal insert/delete behavior.
+        kept=[]
+        for item in project.cell_formats:
+            if not item['start'] <= destination <= item['end']:
+                kept.append(item)
+                continue
+            if item['start'] < destination:
+                kept.append(dict(item,end=destination-1))
+            if destination < item['end']:
+                kept.append(dict(item,start=destination+1))
+        kept.extend(dict(item,start=destination,end=destination) for item in moved_formats[change.sheet_row])
+        project.cell_formats[:]=kept
+    change_marks = [
+        dict(start=a, end=b, was=' / '.join(row_text(r) for r in c.old) if c.old else '')
+        for (a, b), c in zip(marks, with_new)]
+    # Import notes from the revised sheet apply to the rows that came from it.
+    for note in notes:
+        for (a, b), c in zip(marks, with_new):
+            if c.sheet_row - 1 <= note['start'] < c.sheet_row - 1 + len(c.new):
+                at = a + note['start'] - (c.sheet_row - 1)
+                project.import_notes.append(dict(start=at, end=at, message=note['message']))
+    project.base_rows = [list(r) for r in new_rows]
+    project.hidden_rows[:] = ingest.map_hidden_rows(new_rows, rows)
+    project.base_hidden_rows[:] = ingest.hidden_ranges(new_rows)
+    return rows,change_marks

@@ -254,6 +254,7 @@ def test_drag_logo_in_preview_and_logo_bar(app, tmp_path):
     view.resize(960, 540)
     view.width_px, view.height_px, view.speed, view.head = p.look.width, p.look.height, build.solution.speed, 0
     view.set_logos(build.layout.logos)
+    view.set_busy(False)
     logo = build.layout.logos[0]
     # Put the logo mid-frame, then press on its centre and drag 96 display px right, 48 down.
     view.set_frame(round((logo.y + p.look.height / 2) / build.solution.speed))
@@ -265,6 +266,13 @@ def test_drag_logo_in_preview_and_logo_bar(app, tmp_path):
 
     view.mousePressEvent(mouse(QEvent.MouseButtonPress, centre))
     assert view.selected == 'A' and win.preview.logo_bar.dx.isEnabled()
+    # Selecting and moving in one gesture must leave the artwork in place.
+    view.mouseMoveEvent(mouse(QEvent.MouseMove, centre + QPointF(96, 48)))
+    assert view._drag == (0, 0)
+    view.mouseReleaseEvent(mouse(QEvent.MouseButtonRelease, centre, Qt.NoButton))
+    view.mousePressEvent(mouse(QEvent.MouseButtonPress, centre))
+    view.mouseMoveEvent(mouse(QEvent.MouseMove, centre + QPointF(1, 1)))
+    assert view._drag == (0, 0)
     view.mouseMoveEvent(mouse(QEvent.MouseMove, centre + QPointF(96, 48)))
     view.mouseReleaseEvent(mouse(QEvent.MouseButtonRelease, centre + QPointF(96, 48), Qt.NoButton))
     win._debounce.stop()

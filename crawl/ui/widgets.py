@@ -316,6 +316,7 @@ class _FrameViewMixin:
         self.setMinimumSize(320, 180)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.ClickFocus)
+        self.review_boxes = []
         self.hit_regions = []
         self.logos: list = []            # layout.LogoItem, in content px
         self.selected = ""
@@ -445,13 +446,16 @@ class _FrameViewMixin:
         if ev.button() != Qt.LeftButton:
             return
         self.setFocus()
+        lg = self.logo_at(ev.position())
+        already_selected = lg is not None and lg.label == self.selected
         region = self.credit_at(ev.position())
         if region and region.row > 0:
             self.credit_selected.emit(region.row, region.target, region.column, False)
-        lg = self.logo_at(ev.position())
         self._drag = (0, 0)
         self.select_logo(lg.label if lg else "")
-        self._press = ev.position() if lg else None
+        self._press = ev.position() if already_selected else None
+        self._drag_started = False
+        self._guides = []
 
     def mouseMoveEvent(self, ev):
         if self._press is None:
@@ -460,6 +464,10 @@ class _FrameViewMixin:
             return
         k = self._geom()[4]
         d = ev.position() - self._press
+        if not self._drag_started:
+            if d.manhattanLength() < QApplication.startDragDistance():
+                return
+            self._drag_started = True
         dx, dy = int(round(d.x() / k)), int(round(d.y() / k))
         if ev.modifiers() & Qt.ShiftModifier:   # constrain to one axis
             dx, dy = (dx, 0) if abs(dx) >= abs(dy) else (0, dy)
@@ -531,6 +539,14 @@ class _FrameViewMixin:
             dst = QRectF(ox, oy + content_top * k, w,
                          self.strip.height() / self.scale * k)
             self._draw_strip(p, dst, target)
+            if self.review_boxes:
+                p.save()
+                p.setPen(QPen(QColor(theme.ACCENT), 2))
+                p.setBrush(theme.color(theme.ACCENT, 34))
+                for left,top,right,bottom in self.review_boxes:
+                    rect=QRectF(ox+left*k,oy+(content_top+top)*k,(right-left)*k,(bottom-top)*k)
+                    p.drawRoundedRect(rect.adjusted(-3,-2,3,2),3,3)
+                p.restore()
             sel = self._selected_item()
             if sel is not None:
                 here = self.logo_rect(sel)
@@ -988,8 +1004,14 @@ class PreviewPanel(QWidget):
         lay.setSpacing(0)
         preview_header = QHBoxLayout()
         preview_header.setContentsMargins(8, 4, 8, 4)
-        preview_header.addWidget(QLabel("Crawl preview"))
+        self.heading=QLabel("Crawl preview")
+        preview_header.addWidget(self.heading)
         preview_header.addStretch(1)
+        self.still_button=QToolButton()
+        self.still_button.setText("Save frame…")
+        self.still_button.setToolTip("Export the current crawl frame as a PNG or JPEG")
+        self.still_button.setEnabled(False)
+        preview_header.addWidget(self.still_button)
         self.expand_button = QToolButton()
         self.expand_button.setIcon(panel_expand_icon())
         self.expand_button.setAccessibleName("Expand crawl preview")

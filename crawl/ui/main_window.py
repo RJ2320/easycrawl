@@ -10,20 +10,20 @@ from typing import Optional
 
 from PySide6.QtCore import QUrl, QProcess, QSettings, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtGui import QDesktopServices, QAction, QColor, QIcon, QKeySequence
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
                                QFormLayout, QFrame, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
                                QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton, QRadioButton,
                                QScrollArea, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget,
-                               QVBoxLayout, QWidget,QStyle)
+                               QVBoxLayout, QWidget,QStyle,QToolButton)
 
-from .. import export, gsheets, ingest, project as proj
+from .. import export, fonts, gsheets, ingest, project as proj
 from ..timing import frames_to_tc, tc_to_frames
 from . import theme
 from .import_dialog import ImportDialog
 from .relink_dialog import RelinkDialog
 from .. import relink
 from .snapshot_dialog import SnapshotDialog
-from .sheet_editor import SheetEditor
+from .sheet_editor import SheetEditor, UNDO_LIMIT
 from .music_panel import MusicPanel
 from .logo_workspace import LogoWorkspace
 from .workspace_navigation import WorkspaceNavigation, StyleDisclosure
@@ -192,7 +192,7 @@ class TimingPanel(QWidget):
 
 class LookPanel(QWidget):
     changed = Signal()
-    all_colors_changed = Signal()
+    global_styles_changed = Signal()
 
     def __init__(self, project: proj.Project, parent=None):
         super().__init__(parent)
@@ -308,6 +308,10 @@ class LookPanel(QWidget):
         self.all_colors.setToolTip("Apply one color to every project text style, including music. Individual cell color overrides take precedence.")
         self.all_colors.changed.connect(self._set_all_colors)
         colors = QFormLayout()
+        self.all_families=QPushButton("Change family…")
+        self.all_families.setToolTip("Choose one installed family for all project styles, including music. Keep each style’s size, spacing and closest available weight.")
+        self.all_families.clicked.connect(self.choose_family)
+        colors.addRow("Font family · all styles",self.all_families)
         colors.addRow("Font color · all styles", resettable(self.all_colors, lambda: (1,1,1), "all font colors", self._set_all_colors))
         il.addLayout(colors)
         il.addWidget(self.advanced_toggle)
@@ -334,6 +338,41 @@ class LookPanel(QWidget):
         for w in self._geo_widgets():
             w.valueChanged.connect(self._apply)
 
+    def choose_family(self):
+        families=fonts.families()
+        names=sorted(families,key=str.casefold)
+        if not names:
+            return
+        current=fonts.resolve(self.project.look.name.font)
+        index=names.index(current.family) if current and current.family in families else 0
+        dialog=QDialog(self)
+        dialog.setWindowTitle("Change project font family")
+        form=QFormLayout(dialog)
+        picker=QComboBox()
+        picker.addItems(names)
+        picker.setCurrentIndex(index)
+        form.addRow("Font family for all styles",picker)
+        caps=QCheckBox("Small caps for lowercase letters")
+        caps.setToolTip("In mixed-case credits, draw lowercase letters as capitals at 75% of the font size.")
+        caps.setChecked(self.project.look.name.small_caps)
+        form.addRow(caps)
+        buttons=QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if not dialog.exec():
+            return
+        family=picker.currentText()
+        for style in self.project.look.styles().values():
+            current=fonts.resolve(style.font)
+            old_style=current.style if current else style.font.partition(":")[2]
+            face=fonts.matching_family_face(families[family],old_style)
+            style.font=f"{face.family}:{face.style}"
+            style.small_caps=caps.isChecked()
+        self.load()
+        self.global_styles_changed.emit()
+        self.changed.emit()
+
     def refresh_color(self):
         colors = {tuple(style.color) for style in self.project.look.styles().values()}
         self.all_colors.set_value(self.project.look.name.color)
@@ -348,7 +387,7 @@ class LookPanel(QWidget):
         for editor in self.editors.values():
             editor.color.set_value(color)
         self.refresh_color()
-        self.all_colors_changed.emit()
+        self.global_styles_changed.emit()
         self.changed.emit()
 
     def _geo_widgets(self):
@@ -683,9 +722,11 @@ class MainWindow(QMainWindow):
 
         for panel in (self.timing_panel, self.look_panel, self.output_panel, self.music_panel):
             panel.changed.connect(self._panel_changed)
-        self.look_panel.all_colors_changed.connect(self.music_panel.load)
+        self.look_panel.global_styles_changed.connect(self.music_panel.load)
         self.music_panel.changed.connect(self.look_panel.refresh_color)
         self.look_panel.changed.connect(self.look_panel.refresh_color)
+        self._look_undo = []
+        self._look_redo = []
         self._panel_last = self._panel_state()
         self.output_panel.resolution_requested.connect(self.change_resolution)
         self.output_panel.fps_requested.connect(self.timing_panel.fps.setEditText)
@@ -828,6 +869,10 @@ class MainWindow(QMainWindow):
         self.import_history_button=QPushButton('Import history…')
         self.import_history_button.setToolTip('Review the source spreadsheets, import dates, and revision decisions')
         self.import_history_button.clicked.connect(self.show_import_history)
+        self.sheet_refresh_button=QToolButton()
+        self.sheet_refresh_button.setAccessibleName("Refresh linked Google Sheet")
+        self.sheet_refresh_button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        row.addWidget(self.sheet_refresh_button)
         row.addWidget(self.import_history_button)
         row.addStretch(1)
         self.top_page_buttons={}
@@ -938,6 +983,8 @@ class MainWindow(QMainWindow):
         running=self._exporting() if running is None else running
         self.export_action.setEnabled(self.build is not None and not running)
         self.review_pdf_action.setEnabled(self.build is not None and not running)
+        self.still_action.setEnabled(self.build is not None)
+        self.preview.still_button.setEnabled(self.build is not None)
         self.cancel_export_action.setEnabled(running and not getattr(self,'_export_cancel_pending',False))
 
     def _set_chips(self, values):
@@ -1018,6 +1065,18 @@ class MainWindow(QMainWindow):
         if state == self._panel_last:
             return
         picture_changed = state[0] != self._panel_last[0]
+        if picture_changed:
+            old_look, _, old_columns, *_ = json.loads(self._panel_last[0])
+            new_look, _, new_columns, *_ = json.loads(state[0])
+            if (old_look["width"], old_look["height"]) != (new_look["width"], new_look["height"]):
+                # Resolution changes also scale logo positions and other project settings.
+                self._look_undo.clear()
+                self._look_redo.clear()
+            elif (old_look,old_columns) != (new_look,new_columns):
+                self._look_undo.append((old_look,old_columns))
+                del self._look_undo[:-UNDO_LIMIT]
+                self._look_redo.clear()
+            self._sync_history()
         self._panel_last = state
         self._unsaved = True
         self._sync_export_label()
@@ -1041,7 +1100,9 @@ class MainWindow(QMainWindow):
         google = m.addMenu("Google Sheet")
         self.refresh_action = self._act(google, "Refresh from Google Sheet", "Ctrl+Shift+U",
                                         lambda: self._fetch_google(manual=True))
-        self.refresh_action.setToolTip("Download the sheet again and review what changed")
+        self.refresh_action.setIcon(self.style().standardIcon(QStyle.SP_BrowserReload))
+        self.refresh_action.setToolTip("Refresh the linked Google Sheet and review changes (Ctrl+Shift+U)")
+        self.sheet_refresh_button.setDefaultAction(self.refresh_action)
         self.master_source_action = self._act(google, "Google Sheet is master for credit text", None,
             lambda checked: self._set_google_master(checked))
         self.master_source_action.setCheckable(True)
@@ -1076,6 +1137,8 @@ class MainWindow(QMainWindow):
         self._act(presets, "Load Look…", None, self.load_look)
         m.addSeparator()
         file_export=m.addMenu("Export")
+        self.still_action=self._act(file_export,"Current frame (PNG or JPEG)…",None,lambda: self.export_still(self.build,self.preview))
+        self.preview.still_button.clicked.connect(self.still_action.trigger)
         self.review_pdf_action=self._act(file_export, "Review PDF…", None, self.export_review_pdf)
         self.review_pdf_action.setEnabled(self.build is not None)
         m.addSeparator()
@@ -1126,6 +1189,7 @@ class MainWindow(QMainWindow):
         self.cancel_export_action.setEnabled(False)
         self._act(r, "Export Settings…", None, lambda: self._open_top_page(self.output_panel))
         r.addSeparator()
+        r.addAction(self.still_action)
         r.addAction(self.review_pdf_action)
         self._act(r, "Export Credits as CSV…", None, self.sheet_editor.export_csv)
         self._act(r, "Check a Rendered Movie…", None, self.check_movie)
@@ -1133,6 +1197,46 @@ class MainWindow(QMainWindow):
         help_menu = self.menuBar().addMenu("&Help")
         self._act(help_menu, "Update EasyCrawl…", None, self.update_app)
         self._sync_export_label()
+
+    def export_still(self,build,panel):
+        if build is None:
+            return
+        from ..render import render_still
+        panel.play.setChecked(False)
+        frame=panel.slider.value()
+        project=Path(self.project_path or self.project.source or "Credits")
+        name=project.name.removesuffix(proj.PROJECT_SUFFIX) if self.project_path else project.stem
+        owner=getattr(self,"_revision_dialog",None) or self
+        dialog=QFileDialog(owner,"Save current crawl frame")
+        dialog.setAcceptMode(QFileDialog.AcceptSave)
+        dialog.setNameFilters(["PNG image (*.png)","JPEG image (*.jpg *.jpeg)"])
+        dialog.setDefaultSuffix("png")
+        dialog.filterSelected.connect(lambda selected: dialog.setDefaultSuffix("jpg" if selected.startswith("JPEG") else "png"))
+        dialog.selectFile(str(project.with_name(f"{name} - Frame {frame}")))
+        if not dialog.exec():
+            return
+        path=Path(dialog.selectedFiles()[0])
+        if path.suffix.lower() not in (".jpg",".jpeg",".png"):
+            QMessageBox.warning(owner,"Could not save frame","Choose a .png, .jpg or .jpeg filename.")
+            return
+        from tempfile import NamedTemporaryFile
+        temporary=None
+        try:
+            image=render_still(build.layout,self.project.look,frame,self.project.timing.head_hold,build.solution.speed)
+            with NamedTemporaryFile(dir=path.parent,delete=False) as output:
+                temporary=Path(output.name)
+                if path.suffix.lower()==".png":
+                    image.save(output,"PNG")
+                else:
+                    image.save(output,"JPEG",quality=95,subsampling=0)
+            temporary.replace(path)
+        except Exception as error:
+            QMessageBox.warning(owner,"Could not save frame",str(error))
+        else:
+            self.statusBar().showMessage(f"Saved frame {frame} to {path}",8000)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def export_review_pdf(self):
         from .review_pdf import section_choices, write_review
@@ -1238,14 +1342,44 @@ class MainWindow(QMainWindow):
     # ---- undo --------------------------------------------------------------
 
     def undo(self):
-        self.sheet_editor.undo()
+        if self.tabs.currentWidget() is self.look_tabs:
+            self._restore_look(self._look_undo,self._look_redo)
+        elif self.tabs.currentWidget() in (self.sheet_editor,self.logo_workspace):
+            self.sheet_editor.undo()
 
     def redo(self):
-        self.sheet_editor.redo()
+        if self.tabs.currentWidget() is self.look_tabs:
+            self._restore_look(self._look_redo,self._look_undo)
+        elif self.tabs.currentWidget() in (self.sheet_editor,self.logo_workspace):
+            self.sheet_editor.redo()
+
+    def _restore_look(self,source,destination):
+        if not source:
+            return
+        from ..look import Look
+        project=self.project
+        destination.append((project.look.to_dict(),project.list_columns))
+        look,project.list_columns=source.pop()
+        project.look=Look.from_dict(look)
+        self.look_panel.load()
+        self.music_panel.load()
+        self._panel_last=self._panel_state()
+        self._unsaved=True
+        self._sync_history()
+        self.schedule_rebuild()
 
     def _sync_history(self):
-        self.undo_action.setEnabled(self.sheet_editor.can_undo())
-        self.redo_action.setEnabled(self.sheet_editor.can_redo())
+        page=self.tabs.currentWidget()
+        scope=self.tabs.tabText(self.tabs.currentIndex())
+        if page is self.look_tabs:
+            undo,redo=bool(self._look_undo),bool(self._look_redo)
+        elif page in (self.sheet_editor,self.logo_workspace):
+            undo,redo=self.sheet_editor.can_undo(),self.sheet_editor.can_redo()
+        else:
+            undo,redo=False,False
+        for action,verb,enabled in ((self.undo_action,"Undo",undo),(self.redo_action,"Redo",redo)):
+            action.setText(f"{verb} {scope} change")
+            action.setEnabled(enabled)
 
     def _dismissed_changed(self):
         """Keep the build's findings (which gate export) in step with the dismissals."""
@@ -1255,7 +1389,10 @@ class MainWindow(QMainWindow):
             self.build.findings = [f for f in self.build.findings if not (f.key and f.key in hidden)]
 
     def _history_restored(self):
-        """Undo/redo swapped logos, arrangements and rows back in: refresh what shows them."""
+        """Refresh controls bound to restored project values."""
+        self.look_panel.load()
+        self.music_panel.load()
+        self._panel_last = self._panel_state()
         label = self.preview.view.selected
         if label:
             self.preview.logo_bar.load(label, self.project.logo_settings.get(label, {}))
@@ -1426,6 +1563,8 @@ class MainWindow(QMainWindow):
             self.project.record_import(rows)
             self.project.import_notes[:] = notes
             self.project.dismissed[:] = [k for k in self.project.dismissed if not k.startswith("import|")]
+        self._look_undo.clear()
+        self._look_redo.clear()
         self.sheet_editor.load(rows)
         self.crawl = proj.crawl_from_rows(self.project, rows)
         if path and not self.project.output_dir:
@@ -1479,8 +1618,15 @@ class MainWindow(QMainWindow):
         found = (changes.source_diff(self.sheet_editor.rows(),new_rows,protected_logos=self.project.logos) if master
                  else changes.diff(self.project.base_rows, self.sheet_editor.rows(), new_rows))
         name = "the Google Sheet" if from_google else Path(path).name
+        def snapshot_before_revision():
+            snap=self.project.create_snapshot(f"Before revision from {name}", rows=self.sheet_editor.rows())
+            # Import setup may already have selected a different worksheet or columns.
+            snap["state"]["sheet"],snap["state"]["columns"],snap["state"]["start_row"]=import_settings
+
+        visibility_changed=ingest.hidden_ranges(new_rows) != self.project.base_hidden_rows
         if not found:
-            if ingest.hidden_ranges(new_rows) != self.project.base_hidden_rows:
+            if visibility_changed:
+                snapshot_before_revision()
                 self.sheet_editor.apply_update(new_rows, [], notes)
                 self._unsaved = True
             # Still the new reference point: its rows match what is here.
@@ -1507,6 +1653,8 @@ class MainWindow(QMainWindow):
                 restore_import_settings()
                 return
             accepted = dialog.accepted_changes()
+        if accepted or visibility_changed:
+            snapshot_before_revision()
         self.project.source = str(Path(path).resolve())
         if not from_google:
             self.project.source_url = ""
@@ -1655,7 +1803,10 @@ class MainWindow(QMainWindow):
         settings = self._settings()
         settings.setValue("google/watch", self.watch_action.isChecked())
         settings.setValue("google/auto_apply", self.auto_apply_action.isChecked())
-        self.refresh_action.setEnabled(linked)
+        self.sheet_refresh_button.setVisible(linked)
+        self.refresh_action.setEnabled(linked and not (self._fetch_worker and self._fetch_worker.isRunning()))
+        if linked:
+            self.sheet_refresh_button.setToolTip(f"{self.refresh_action.toolTip()}\n{self.project.source_url}")
         self.watch_action.setEnabled(linked)
         self.auto_apply_action.setEnabled(linked and self.watch_action.isChecked())
         if linked and self.watch_action.isChecked():
@@ -1681,6 +1832,9 @@ class MainWindow(QMainWindow):
         worker.unchanged.connect(lambda path: self._fetch_unchanged(path) if self._fetch_worker is worker and self.project.source_url == worker.project.source_url else None)
         worker.failed.connect(lambda message: self._fetch_failed(message) if self._fetch_worker is worker and self.project.source_url == worker.project.source_url else None)
         self._fetch_worker = worker
+        self.refresh_action.setEnabled(False)
+        worker.finished.connect(lambda: self.refresh_action.setEnabled(bool(self.project.source_url))
+                                if self._fetch_worker is worker else None)
         worker.start()
 
     def _fetch_changed(self, path: str):
@@ -1724,7 +1878,7 @@ class MainWindow(QMainWindow):
             self._fetch_google(manual=True)
 
     def _modal_open(self) -> bool:
-        return QApplication.activeModalWidget() is not None
+        return getattr(self,"_revision_dialog",None) is not None or QApplication.activeModalWidget() is not None
 
     def open_project(self, path: str = ""):
         if not path:
@@ -2020,6 +2174,8 @@ class MainWindow(QMainWindow):
 
     def _workspace_changed(self, *_):
         active = self.tabs.currentWidget() is self.logo_workspace
+        self.sheet_editor.history_scope=self.tabs.tabText(self.tabs.currentIndex())
+        self._sync_history()
         self.logo_workspace.viewer_toolbar.setVisible(active)
         arranged=active and self.logo_workspace.preview_mode.currentData()=='arrange'
         self.logo_inspectors.setCurrentIndex(1 if arranged else 0)
@@ -2239,6 +2395,10 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Export failed: {first}")
 
     def closeEvent(self, event):
+        if getattr(self,"_revision_dialog",None) is not None:
+            self._revision_dialog.raise_()
+            event.ignore()
+            return
         if self._exporting():
             if QMessageBox.question(self, "Export running", "An export is running. Cancel it and close?") \
                     != QMessageBox.Yes:

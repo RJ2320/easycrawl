@@ -131,7 +131,12 @@ def test_workspace_links_grid_undo_and_source_position(tmp_path):
     assert p.logo_settings['A']['mode']=='grayscale'
     ws.show_row.emit(1)
     assert win.tabs.currentWidget() is win.sheet_editor
-    win.sheet_editor.undo()
+    assert not win.undo_action.isEnabled()
+    win.undo()
+    assert p.logo_settings['A']['mode']=='grayscale'
+    win.tabs.setCurrentWidget(ws)
+    assert win.undo_action.text()=='Undo Logos change'
+    win.undo_action.trigger()
     win._debounce.stop()
     assert not p.logo_settings
     win._unsaved=False

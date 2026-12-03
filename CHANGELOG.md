@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Crop selected logo artwork with a live preview and reset control.
+- Select logos before dragging, with a movement threshold to prevent accidental nudges.
+- Export the current preview frame as PNG or JPEG.
+- Save automatic project snapshots before applying revised sheets.
+- Choose small caps when changing the project font family.
+
+- Undo and Redo follow the active tab. Look has a separate history for font auditions and other style changes.
+
+- Review an exact name moving within a column as one change showing its old and new cells. Apply or reject in place to advance to the next pending change. Applied items are green and rejected items are red.
+
+- Review one sheet change at a time in a rendered crawl preview and finish with just the applied changes.
+- Change the font family across all project styles in Look while keeping each style’s closest available weight and slant.
+
 ## 0.3.24
 
 - Choose a font color for all credit styles in Look, or adjust individual styles including music. Per-cell color overrides remain available.

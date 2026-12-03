@@ -53,6 +53,7 @@ def test_real_import_update_cancel_and_no_changes(app,tmp_path,monkeypatch):
     monkeypatch.setattr(ChangeDialog,'exec',lambda self: ChangeDialog.Rejected)
     assert win.update_from_sheet(revised) is None
     assert len(p.import_history)==1 and p.source==first
+    assert not p.snapshots
     assert p.source_url=='https://example.com/original'
     monkeypatch.setattr(ChangeDialog,'exec',lambda self: ChangeDialog.Accepted)
     win.update_from_sheet(revised);win._debounce.stop()
@@ -60,12 +61,17 @@ def test_real_import_update_cancel_and_no_changes(app,tmp_path,monkeypatch):
     assert p.import_history[-1]['applied']==1
     assert p.import_history[-1]['source']==revised and p.source_url==''
     assert p.rows[0][2]=='Ada'
+    snapshot,=p.snapshots
+    assert snapshot['state']['rows']==rows and snapshot['state']['source']==first
+    assert snapshot['state']['source_url']=='https://example.com/original'
+    assert snapshot['name']=='Before revision from revised.csv'
     assert 'revised.csv' in win.subtitle_label.text()
     monkeypatch.setattr(QMessageBox,'information',lambda *args: None)
     win.update_from_sheet(revised)
     assert len(p.import_history)==3 and p.import_history[-1]['action']=='No changes'
     win.update_from_sheet(revised,silent=True)
     assert len(p.import_history)==3
+    assert p.snapshots==[snapshot]
     dialog=ImportHistoryDialog(p)
     assert dialog.table.item(0,1).text()=='revised.csv'
     assert dialog.table.item(2,1).text()=='first.csv'

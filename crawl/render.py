@@ -67,7 +67,7 @@ def render_panel(L: Layout, look: Look, top: int, bottom: int, scale: float = 1.
 
 
 def _draw_text(d: ImageDraw.ImageDraw, font, st, ln: Line, x: float, y: float, s: float, fill):
-    parts = list(text.runs(st, ln.text))
+    parts = list(text.glyph_runs(st, ln.text))
     if len(parts) > 1 or (parts and parts[0][1] != ln.text):
         total = text.width(st, ln.text, s)
         if ln.anchor[0] == "m":
@@ -159,6 +159,20 @@ def render_all(L: Layout, look: Look, out_dir: str, basename: str = "crawl",
         if progress:
             progress(i + 1, n)
     return paths
+
+
+def render_still(layout: Layout, look: Look, frame: int, head_hold: int, speed: int) -> Image.Image:
+    """Render the visible delivery frame on black at the preview playhead."""
+    from .export import needs_colour
+    top=(frame-head_hold)*speed-look.height
+    start=max(0,top)
+    end=min(layout.target_height,top+look.height)
+    image=Image.new("RGB",(look.width,look.height))
+    if start<end:
+        strip=render_panel(layout,look,start,end,supersample=look.supersample,
+                           colour=needs_colour(look,layout))
+        image.paste(strip.convert("RGB"),(0,start-top))
+    return image
 
 
 def render_preview(L: Layout, look: Look, scale: float = 0.25) -> Image.Image:

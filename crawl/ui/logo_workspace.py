@@ -112,6 +112,9 @@ class LogoWorkspace(QWidget):
         add.clicked.connect(self.add_artwork)
         replace_button = QPushButton('Replace selected logo…')
         self.replace_button = replace_button
+        self.crop_button = QPushButton('Crop logo…')
+        self.crop_button.setEnabled(False)
+        self.crop_button.clicked.connect(self.crop_artwork)
         self.remove_button = QPushButton('Remove logo')
         self.remove_button.clicked.connect(self.remove_artwork)
         self.replace_button.setEnabled(False)
@@ -142,7 +145,7 @@ class LogoWorkspace(QWidget):
         layout.addWidget(QLabel('Artwork in selected block'))
         layout.addWidget(self.artwork, 1)
         layout.addLayout(buttons)
-        selected_actions=QHBoxLayout();selected_actions.addWidget(replace_button);selected_actions.addWidget(self.remove_button)
+        selected_actions=QHBoxLayout();selected_actions.addWidget(replace_button);selected_actions.addWidget(self.remove_button);selected_actions.addWidget(self.crop_button)
         layout.addLayout(selected_actions)
         layout.addWidget(show)
         self.canvas = QWidget()
@@ -150,7 +153,7 @@ class LogoWorkspace(QWidget):
         self.view = LogoCanvas()
         self.inspector = LogoBar()
         self.inspector.show()
-        self.view.setToolTip('Select logos in the list, or Shift-click artwork. Drag to reposition; Alt / Option bypasses snapping. Use the top controls for size, position and tone.')
+        self.view.setToolTip('Select logos in the list, or Shift-click artwork. Click to select, then drag the selected logo to reposition; Alt / Option bypasses snapping. Use the top controls for size, position and tone.')
         self.alignment_buttons={}
         self.viewer_toolbar=QWidget()
         tools=QHBoxLayout(self.viewer_toolbar)
@@ -477,6 +480,20 @@ class LogoWorkspace(QWidget):
         self.editor.add_logo_paths(prepared,names=[Path(path).stem for path in paths])
         self.refresh()
 
+    def crop_artwork(self):
+        selected=self.artwork.selectedItems()
+        if len(selected)!=1:
+            return
+        label=selected[0].text()
+        from .logo_crop_dialog import LogoCropDialog
+        try:
+            dialog=LogoCropDialog(self.project.logos[label],self.project.logo_settings.get(label,{}),self)
+        except (OSError,ValueError) as error:
+            QMessageBox.warning(self,'Cannot crop logo',str(error))
+            return
+        if dialog.exec():
+            self.setting_changed.emit(label,{"crop":dialog.crop_box()})
+
     def replace_artwork(self):
         selected = self.artwork.selectedItems()
         if len(selected) != 1:
@@ -490,6 +507,7 @@ class LogoWorkspace(QWidget):
             if not prepared:
                 return
             self.project.logos[current.text()] = prepared[0]
+            self.project.logo_settings.get(current.text(), {}).pop("crop", None)
             self.editor._changed()
             self.refresh()
 
@@ -505,6 +523,7 @@ class LogoWorkspace(QWidget):
         labels = {item.text() for item in self.artwork.selectedItems()}
         self.view.set_selection(labels)
         self.selection_count.setText(f'{len(labels)} selected' if labels else 'Select logos')
+        self.crop_button.setEnabled(len(self.artwork.selectedItems()) == 1 and bool(self.project.logos.get(self.artwork.selectedItems()[0].text())))
         self.replace_button.setEnabled(len(labels) == 1)
         self.remove_button.setEnabled(bool(labels))
         order = [self.artwork.item(i).text() for i in range(self.artwork.count())]
