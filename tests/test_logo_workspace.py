@@ -126,7 +126,7 @@ def test_workspace_links_grid_undo_and_source_position(tmp_path):
     assert win.preview.view.selected=='A'
     assert ws.alignment_buttons['left'].isEnabled() is False
     assert ws.alignment_buttons['distribute_x'].isEnabled() is False
-    ws.inspector.greyscale.setChecked(True)
+    ws.inspector.mode.setCurrentIndex(1)
     win._debounce.stop()
     assert p.logo_settings['A']['mode']=='grayscale'
     ws.show_row.emit(1)
@@ -255,11 +255,11 @@ def test_greyscale_inspector_syncs_render_save_undo_and_reset(tmp_path):
     win.logo_workspace.artwork.setCurrentRow(0)
     win.preview.view.select_logo('A')
     bar = win.preview.logo_bar
-    bar.greyscale.setChecked(True)
+    bar.mode.setCurrentIndex(1)
     win._debounce.stop()
     assert p.logo_settings['A']['mode'] == 'grayscale'
-    assert win.logo_workspace.inspector.greyscale.isChecked()
-    assert win.logo_workspace.inspector.greyscale.isChecked()
+    assert win.logo_workspace.inspector.mode.currentIndex() == 1
+    assert win.logo_workspace.inspector.mode.currentIndex() == 1
     path = tmp_path / 'grey.crawl.json'
     p.save(str(path))
     loaded = Project.load(str(path))
@@ -271,12 +271,12 @@ def test_greyscale_inspector_syncs_render_save_undo_and_reset(tmp_path):
     win.sheet_editor.undo()
     win._debounce.stop()
     assert 'A' not in p.logo_settings
-    assert not bar.greyscale.isChecked()
-    bar.greyscale.setChecked(True)
+    assert not bar.mode.currentIndex() == 1
+    bar.mode.setCurrentIndex(1)
     bar.reset.click()
     win._debounce.stop()
     assert 'A' not in p.logo_settings
-    assert not bar.greyscale.isChecked()
+    assert not bar.mode.currentIndex() == 1
     win._unsaved = False
     win.close()
 
@@ -420,3 +420,220 @@ def test_move_without_selection_or_past_boundary_does_not_create_grid():
     w.artwork.setCurrentRow(0);w.reorder(-1)
     assert not p.arrangements and logo_list(w)==['A','B','C']
     w.close();e.close()
+
+
+def test_logo_selection_keeps_preview_geometry(qt_application_lifetime):
+    from crawl.ui.main_window import MainWindow
+    app = qt_application_lifetime
+    win = MainWindow(Project())
+    win.resize(1500, 900)
+    win.show()
+    win.tabs.setCurrentWidget(win.logo_workspace)
+    app.processEvents()
+    before = win.preview_stack.geometry()
+    for label in ("Example", "", "Example", ""):
+        win._logo_selected(label)
+        app.processEvents()
+        assert win.preview_stack.geometry() == before
+        assert win.preview.logo_bar.auto.isEnabled() == bool(label)
+    win._unsaved = False
+    win.close()
+
+
+def test_custom_logo_rows_render_roundtrip_and_undo(tmp_path):
+    from crawl.ui.main_window import MainWindow
+    from collections import Counter
+    p = Project(rows=[[f"[Logo: Item {i}]", "", ""] for i in range(12)])
+    win = MainWindow(p)
+    win._debounce.stop()
+    ws = win.logo_workspace
+    win.tabs.setCurrentWidget(ws)
+    ws.row_counts.setText("4, 3, 3, 2")
+    ws.apply_grid()
+    win._debounce.stop()
+    assert p.arrangements[0]['logo_row_counts'] == [4, 3, 3, 2]
+    path = tmp_path / 'mixed.crawl.json'
+    p.save(str(path))
+    loaded = Project.load(str(path))
+    rendered = layout(load_crawl(loaded), loaded.look)
+    assert list(Counter(item.y for item in rendered.logos).values()) == [4, 3, 3, 2]
+    assert [item.label for item in rendered.logos] == [f'Item {i}' for i in range(12)]
+    win.undo()
+    win._debounce.stop()
+    assert not p.arrangements
+    win.redo()
+    win._debounce.stop()
+    assert p.arrangements[0]['logo_row_counts'] == [4, 3, 3, 2]
+    win._unsaved = False
+    win.close()
+
+
+def test_logo_sizing_controls_live_on_logos_and_undo(tmp_path):
+    from crawl.ui.main_window import MainWindow
+    p = project(tmp_path)
+    win = MainWindow(p)
+    win._debounce.stop()
+    win.tabs.setCurrentWidget(win.logo_workspace)
+    panel = win.look_panel
+    assert win.logo_workspace.isAncestorOf(panel.logo_height)
+    assert win.logo_workspace.isAncestorOf(panel.logo_balance)
+    original = p.look.logo_height
+    panel.logo_height.setValue(original + 30)
+    win._debounce.stop()
+    assert p.look.logo_height == original + 30
+    win.undo()
+    win._debounce.stop()
+    assert p.look.logo_height == original
+    assert panel.logo_height.value() == original
+    win.redo()
+    win._debounce.stop()
+    assert p.look.logo_height == original + 30
+    win._unsaved = False
+    win.close()
+
+
+def test_rebuild_status_does_not_resize_preview(qt_application_lifetime):
+    from crawl.ui.main_window import MainWindow
+    app = qt_application_lifetime
+    win = MainWindow(Project())
+    win.resize(1500, 900)
+    win.show()
+    app.processEvents()
+    before = win.preview_stack.geometry()
+    for message in ('Laying out…', '', 'Saved', ''):
+        win.statusBar().showMessage(message)
+        app.processEvents()
+        assert win.preview_stack.geometry() == before
+    win._unsaved = False
+    win.close()
+
+
+def test_blank_separator_preserves_saved_logo_block_order():
+    from crawl.ui.sheet_editor import SheetEditor
+    from crawl.ui.logo_workspace import LogoWorkspace
+    p = Project(rows=[['[Logo: Separate]', '', ''], ['', '', ''], ['[Logo: B] | [Logo: A]', '', '']])
+    p.arrangements = [dict(start=2, end=2, columns=2, gap=100, logo_grid=True, logo_order=['A','B'])]
+    editor = SheetEditor(p)
+    editor.load(p.rows)
+    ws = LogoWorkspace(p, editor)
+    ws.refresh()
+    assert len(ws.sections) == 2
+    ws.block_list.setCurrentRow(1)
+    assert [ws.artwork.item(i).text() for i in range(ws.artwork.count())] == ['A', 'B']
+    ws.close()
+    editor.close()
+
+
+def test_corner_resize_preserves_proportions_and_commits_once(tmp_path):
+    from PySide6.QtCore import Qt, QPointF, QEvent
+    from PySide6.QtGui import QMouseEvent
+    from crawl.ui.main_window import MainWindow
+    p = project(tmp_path)
+    win = MainWindow(p)
+    win._debounce.stop()
+    ws = win.logo_workspace
+    win.tabs.setCurrentWidget(ws)
+    ws.set_build(prepare(p))
+    view = ws.view
+    view.resize(960, 540)
+    view.set_selection({'A'})
+    view.set_busy(False)
+    start = view._resize_handle().center()
+    rect = view.logo_rect(view._selected_item())
+    end = rect.center() + (start-rect.center()) * .7
+    def event(kind, pos):
+        return QMouseEvent(kind, pos, pos, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+    before = len(win.sheet_editor._undo)
+    view.mousePressEvent(event(QEvent.MouseButtonPress,start))
+    assert view._resizing
+    view.mouseMoveEvent(event(QEvent.MouseMove,end))
+    ghost = view._resize_rect(rect)
+    assert abs(ghost.width()/ghost.height()-rect.width()/rect.height()) < .05
+    assert ghost.center() == rect.center()
+    view.mouseReleaseEvent(event(QEvent.MouseButtonRelease,end))
+    win._debounce.stop()
+    assert .65 < p.logo_settings['A']['scale'] < .75
+    assert len(win.sheet_editor._undo) == before+1
+    win.undo()
+    win._debounce.stop()
+    assert p.logo_settings.get('A', {}).get('scale', 1) == 1
+    win._unsaved = False
+    win.close()
+
+
+def test_moving_bottom_logo_does_not_seek_preview_on_rebuild(tmp_path):
+    from crawl.ui.main_window import MainWindow
+    from crawl.render import render_preview
+    p = project(tmp_path)
+    win = MainWindow(p)
+    win._debounce.stop()
+    win.tabs.setCurrentWidget(win.logo_workspace)
+    def rebuild():
+        build = prepare(p)
+        win._built(build, render_preview(build.layout, p.look, .1))
+    rebuild()
+    ws = win.logo_workspace
+    ws._canvas_selection({'E'})
+    frame = min(win.preview.slider.maximum(), win.preview.slider.value()+12)
+    win.preview.slider.setValue(frame)
+    requests=[]
+    ws.preview_requested.connect(lambda *args: requests.append(args))
+    win._logo_moved('E', 20, 30)
+    win._debounce.stop()
+    rebuild()
+    assert requests == []
+    assert win.preview.slider.value() == frame
+    assert {item.text() for item in ws.artwork.selectedItems()} == {'E'}
+    ws.request_context()
+    assert requests  # Explicit navigation still works.
+    win._unsaved = False
+    win.close()
+
+
+def test_shift_select_in_crawl_view_enables_alignment(tmp_path):
+    from PySide6.QtCore import Qt, QEvent
+    from PySide6.QtGui import QMouseEvent
+    from crawl.ui.main_window import MainWindow
+    from crawl.render import render_preview
+    p = project(tmp_path)
+    win = MainWindow(p)
+    win._debounce.stop()
+    win.tabs.setCurrentWidget(win.logo_workspace)
+    build = prepare(p)
+    win._built(build, render_preview(build.layout,p.look,.1))
+    view = win.preview.view
+    view.resize(960,540)
+    view.set_frame(round(p.look.height/build.solution.speed))
+    for item,mod in zip(build.layout.logos[:2], (Qt.NoModifier,Qt.ShiftModifier)):
+        pos=view.logo_rect(item).center()
+        view.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress,pos,pos,Qt.LeftButton,Qt.LeftButton,mod))
+        view.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease,pos,pos,Qt.LeftButton,Qt.NoButton,mod))
+    assert view.selection == {'A','B'}
+    assert {item.text() for item in win.logo_workspace.artwork.selectedItems()} == {'A','B'}
+    assert win.logo_workspace.alignment_buttons['top'].isEnabled()
+    assert view._resize_handle().isEmpty()
+    win._unsaved=False
+    win.close()
+
+
+def test_arrange_grid_is_view_only(tmp_path, monkeypatch):
+    from crawl.ui.main_window import MainWindow
+    from PySide6.QtWidgets import QInputDialog
+    p = project(tmp_path)
+    win = MainWindow(p)
+    win._debounce.stop()
+    ws = win.logo_workspace
+    win.tabs.setCurrentWidget(ws)
+    state = win.sheet_editor._state()
+    ws.preview_mode.setCurrentIndex(1)
+    assert ws.grid_button.isEnabled()
+    ws.grid_action.setChecked(True)
+    assert ws.view.show_grid
+    monkeypatch.setattr(QInputDialog,'getInt',lambda *args:(200,True))
+    ws._set_grid_spacing()
+    assert ws.view.grid_spacing == 200
+    assert win.sheet_editor._state() == state
+    ws.grid_action.setChecked(False)
+    assert not ws.view.show_grid
+    win._unsaved=False
+    win.close()

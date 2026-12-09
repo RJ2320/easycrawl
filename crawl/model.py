@@ -46,6 +46,7 @@ class ListBlock:
     source_columns: Optional[List[int]] = None  # B/C/D placement for match-sheet layouts
     left_alignment: str = 'center'
     right_alignment: str = 'center'
+    column_layout: str = 'auto'  # auto, equal, compact
     sheet_columns: Optional[List[int]] = None  # preserve column slots across explicit spacer rows
 
     def name_row(self, index):
@@ -67,6 +68,7 @@ class Logo:
     white: float = 1.0      # …and this one full brightness
     mode: str = "original"
     crop: Optional[tuple] = None
+    color: tuple = (1.0, 1.0, 1.0)
 
 
 @dataclass

@@ -591,3 +591,20 @@ def test_default_font_falls_back_but_named_fonts_do_not(monkeypatch):
     with pytest.raises(text.FontError):
         text._load("Gotham Nonexistent:Black", 40)                 # a named font does not quietly change
     text._load.cache_clear()
+
+
+def test_auto_black_uses_cropped_background(tmp_path):
+    from PIL import Image, ImageDraw
+    from crawl import logos
+    path = tmp_path / "cropped-logo.png"
+    im = Image.new("RGBA", (100, 100), "white")
+    draw = ImageDraw.Draw(im)
+    draw.rectangle((10, 10, 89, 89), fill=(40, 40, 40, 255))
+    draw.rectangle((30, 30, 69, 69), fill="white")
+    im.save(path)
+    assert logos.auto_black(str(path)) == 0
+    level = logos.auto_black(str(path), crop=(10, 10, 90, 90))
+    assert 40 / 255 < level < 0.2
+    result = logos.apply_levels(im.crop((10, 10, 90, 90)), level, 1)
+    assert result.getpixel((0, 0)) == (0, 0, 0, 255)
+    assert result.getpixel((40, 40)) == (255, 255, 255, 255)

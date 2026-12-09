@@ -283,12 +283,15 @@ class LookPanel(QWidget):
             ("Total width of thanks / partner lists", self.list_width),
             ("Default automatic list columns", self.list_columns),
             ("Legal text wrap width", self.legal_width),
-            ("Default logo height", self.logo_height),
             ("Space around logos", self.logo_gap),
-            ("Balance different logo shapes", self.logo_balance),
             ("Render supersampling", self.supersample),
         ]:
             g.addRow(label, with_reset(control, label))
+        self.logo_sizing = QGroupBox("Size · all logo blocks")
+        sizing = QFormLayout(self.logo_sizing)
+        sizing.addRow("Default height", with_reset(self.logo_height, "Default logo height"))
+        sizing.addRow("Balance shapes", with_reset(self.logo_balance, "Balance different logo shapes"))
+        self.logo_height.setToolTip("Base height in output pixels for all logo blocks. Each logo's Size % remains a separate adjustment.")
         self.list_columns.setToolTip("Used for automatically detected lists. Explicit Special thanks sections keep their own column count.")
         self.advanced_geometry.hide()
         self.advanced_toggle.toggled.connect(self.advanced_geometry.setVisible)
@@ -648,6 +651,7 @@ class MainWindow(QMainWindow):
         self.music_panel = MusicPanel(self.project)
         self.sheet_editor = SheetEditor(self.project)
         self.logo_workspace = LogoWorkspace(self.project, self.sheet_editor)
+        self.logo_workspace.layout().insertWidget(0, self.look_panel.logo_sizing)
 
         # Tabs follow the work: get the credits right, style them, time them, export.
         tabs = QTabWidget()
@@ -689,7 +693,7 @@ class MainWindow(QMainWindow):
         self.logo_inspectors.addWidget(self.preview.logo_bar)
         self.logo_inspectors.addWidget(self.logo_workspace.inspector)
         viewer_layout.addWidget(self.logo_inspectors)
-        self.logo_inspectors.hide()
+        self.logo_inspectors.show()
         viewer_layout.addWidget(self.preview_stack,1)
         split.addWidget(self.viewer_panel)
         tabs.currentChanged.connect(self._workspace_changed)
@@ -708,8 +712,10 @@ class MainWindow(QMainWindow):
         column.addWidget(split, 1)
         self.setCentralWidget(central)
         status=self.statusBar()
-        status.messageChanged.connect(lambda message:status.setVisible(bool(message)))
-        status.hide()
+        # Reserve the status line: rebuild messages must not resize the preview.
+        status.setSizeGripEnabled(False)
+        status.show()
+        status.show()
         self.resize(1500, 900)
 
         self._debounce = QTimer(self)
@@ -745,6 +751,10 @@ class MainWindow(QMainWindow):
         self.sheet_editor.dismissed_changed.connect(self._dismissed_changed)
         self.preview.view.logo_selected.connect(self._logo_selected)
         self.preview.view.logo_moved.connect(self._logo_moved)
+        self.preview.view.selection_changed.connect(self._preview_logo_selection)
+        self.preview.view.group_moved.connect(self.logo_workspace.move_selected)
+        self.preview.view.logo_scaled.connect(self._logo_scaled)
+        self.logo_workspace.view.logo_scaled.connect(self._logo_scaled)
         self.preview.logo_bar.changed.connect(self.set_logo_setting)
         self.preview.logo_bar.auto_requested.connect(self.auto_logo_levels)
         self.logo_workspace.setting_changed.connect(self.set_logo_setting)
@@ -1072,6 +1082,8 @@ class MainWindow(QMainWindow):
                 # Resolution changes also scale logo positions and other project settings.
                 self._look_undo.clear()
                 self._look_redo.clear()
+            elif self.tabs.currentWidget() is self.logo_workspace:
+                self.sheet_editor.commit_undo("Logos")
             elif (old_look,old_columns) != (new_look,new_columns):
                 self._look_undo.append((old_look,old_columns))
                 del self._look_undo[:-UNDO_LIMIT]
@@ -1137,6 +1149,7 @@ class MainWindow(QMainWindow):
         self._act(presets, "Load Look…", None, self.load_look)
         m.addSeparator()
         file_export=m.addMenu("Export")
+        self._act(file_export,"Review and export movie…",None,self.render)
         self.still_action=self._act(file_export,"Current frame (PNG or JPEG)…",None,lambda: self.export_still(self.build,self.preview))
         self.preview.still_button.clicked.connect(self.still_action.trigger)
         self.review_pdf_action=self._act(file_export, "Review PDF…", None, self.export_review_pdf)
@@ -2049,13 +2062,15 @@ class MainWindow(QMainWindow):
         self.crawl = proj.crawl_from_rows(self.project, self.sheet_editor.rows())
         self.schedule_rebuild()
 
-    def schedule_rebuild(self):
-        self.sheet_editor.rendered_styles.clear()
+    def schedule_rebuild(self, *, logo_only=False):
+        if not logo_only:
+            self.sheet_editor.rendered_styles.clear()
         # Reparse so artwork assignments and list-column changes reach the build.
         if self.crawl is not None:
             self.crawl = proj.crawl_from_rows(self.project, self.sheet_editor.rows())
-            self.sheet_editor.refresh_row_types(self.crawl)
-            self.workspace_navigation.refresh(self.crawl)
+            if not logo_only:
+                self.sheet_editor.refresh_row_types(self.crawl)
+                self.workspace_navigation.refresh(self.crawl)
         self.build = None
         self.logo_workspace.build = None
         self.logo_workspace.view.set_busy(True)
@@ -2064,7 +2079,8 @@ class MainWindow(QMainWindow):
             self.preview.view.set_busy(True)
         if self._worker and self._worker.isRunning():
             self._dirty = True
-        self._debounce.start()
+            self._worker.requestInterruption()
+        self._debounce.start(120 if logo_only else 250)
 
     def _rebuild(self):
         if self.crawl is None:
@@ -2083,7 +2099,7 @@ class MainWindow(QMainWindow):
             return
         self._dirty = False
         self.statusBar().showMessage("Laying out…")
-        self._worker = RebuildWorker(self.project, self.crawl, self, logo_layers=self.logo_workspace._layer_cache)
+        self._worker = RebuildWorker(self.project, self.crawl, self, logo_layers=self.logo_workspace._layer_cache, preview_tiles=getattr(self, "_preview_tiles", {}))
         worker = self._worker
         worker.done.connect(lambda build, image: self._built(build, image) if self._worker is worker else None)
         worker.failed.connect(lambda message: self._build_failed(message) if self._worker is worker else None)
@@ -2098,6 +2114,7 @@ class MainWindow(QMainWindow):
         if self._dirty or self._debounce.isActive():
             return
         self.build = build
+        self._preview_tiles = getattr(build, "preview_tiles", {})
         self.sheet_editor.rendered_styles = {(line.row - 1, line.column): line.style for line in build.layout.lines}
         self.workspace_navigation.refresh(build.crawl)
         s, t, look = build.solution, self.project.timing, self.project.look
@@ -2105,11 +2122,12 @@ class MainWindow(QMainWindow):
         self.sheet_editor.set_findings(build.findings)
         # The strip's own width says what scale it was drawn at (the look may have moved on since).
         self.preview.load(preview_img, preview_img.width / look.width, look.width, look.height, s.speed, t.head_hold,
-                          s.total_frames, t.fps, build.layout.panels, lambda f: frames_to_tc(f, t.fps))
+                          s.total_frames, t.fps, build.layout.panels, lambda f: frames_to_tc(f, t.fps),
+                          prepared_image=getattr(build,"preview_qimage",None))
         self.preview.view.centre_x = look.center_x
         self.preview.view.set_logos(build.layout.logos)
         from ..layout_checks import regions
-        self.preview.view.hit_regions = regions(build.layout, look)
+        self.preview.view.hit_regions = build.hit_regions if hasattr(build,"hit_regions") else regions(build.layout, look)
         self.logo_workspace.set_build(build)
         self.preview.slider.set_markers(self._section_markers(build))
         self.preview.view.set_busy(False)
@@ -2179,7 +2197,7 @@ class MainWindow(QMainWindow):
         self.logo_workspace.viewer_toolbar.setVisible(active)
         arranged=active and self.logo_workspace.preview_mode.currentData()=='arrange'
         self.logo_inspectors.setCurrentIndex(1 if arranged else 0)
-        self.logo_inspectors.setVisible(bool(self.logo_workspace.inspector.label if arranged else self.preview.view.selected))
+        self.logo_inspectors.show()
         self.preview_stack.setCurrentIndex(1 if arranged else 0)
         if active:
             self.preview.play.setChecked(False)
@@ -2187,7 +2205,7 @@ class MainWindow(QMainWindow):
 
     def _logo_context(self,row,label):
         if self.tabs.currentWidget() is not self.logo_workspace:return
-        self.logo_inspectors.setVisible(bool(label))
+        self.logo_inspectors.show()
         if self.logo_workspace.preview_mode.currentData()!='crawl':return
         self.seek_row(row)
         self.preview.view.select_logo(label)
@@ -2203,11 +2221,27 @@ class MainWindow(QMainWindow):
         self.sheet_editor.commit_undo()
         self.schedule_rebuild()
 
+    def _preview_logo_selection(self, labels):
+        if self.tabs.currentWidget() is not self.logo_workspace:
+            return
+        workspace = self.logo_workspace
+        workspace._restoring_build = True
+        try:
+            workspace._canvas_selection(labels)
+        finally:
+            workspace._restoring_build = False
+        if len(labels) != 1:
+            self.preview.logo_bar.load('', {})
+
     def _logo_selected(self, label: str):
         if label:
             self.preview.play.setChecked(False)
         self.preview.logo_bar.load(label, self.project.logo_settings.get(label, {}))
-        self.logo_inspectors.setVisible(bool(label))
+        self.logo_inspectors.show()
+
+    def _logo_scaled(self, label, factor):
+        cfg = self.project.logo_settings.get(label, {})
+        self.set_logo_setting(label, {"scale": max(.05, min(10., cfg.get("scale", 1.) * factor))})
 
     def _logo_moved(self, label: str, dx: int, dy: int):
         cfg = self.project.logo_settings.get(label, {})
@@ -2217,29 +2251,39 @@ class MainWindow(QMainWindow):
         """Black point from the artwork's own background, so its box disappears."""
         from .. import logos
         cfg = self.project.logo_settings.get(label, {})
-        level = logos.auto_black(self.project.logos.get(label), bool(cfg.get("invert")))
+        level = logos.auto_black(self.project.logos.get(label), bool(cfg.get("invert")), crop=cfg.get("crop"))
         if level <= 0:
-            self.statusBar().showMessage(
-                f"{label}: no dark background to remove — it is transparent, already black, or too bright "
-                f"(try Invert first for a light background).")
+            QMessageBox.information(self, "Auto black",
+                f"{label}: no dark gray background was detected.\n\n"
+                "Auto black only removes a dark background; it does not change size or position. "
+                "Transparent or already-black backgrounds need no adjustment. "
+                "For a light background, enable Invert first, then try Auto black.")
             return
         self.set_logo_setting(label, {"black": int(round(level * 100))})
         self.statusBar().showMessage(f"{label}: black point set to {int(round(level * 100))} %")
 
     def set_logo_settings_batch(self, changes):
+        changed = False
         for label, values in changes.items():
             cfg = {**LOGO_DEFAULTS, **self.project.logo_settings.get(label, {}), **values}
+            if cfg == {**LOGO_DEFAULTS, **self.project.logo_settings.get(label, {})}:
+                continue
+            changed = True
             if cfg == LOGO_DEFAULTS:
                 self.project.logo_settings.pop(label, None)
             else:
                 self.project.logo_settings[label] = cfg
+        if not changed:
+            return
         self._unsaved = True
         self.sheet_editor.commit_undo()
-        self.schedule_rebuild()
+        self.schedule_rebuild(logo_only=True)
 
     def set_logo_setting(self, label: str, values: dict):
         """Merge values into the logo's saved settings; all-default entries are dropped."""
         cfg = {**LOGO_DEFAULTS, **self.project.logo_settings.get(label, {}), **values}
+        if cfg == {**LOGO_DEFAULTS, **self.project.logo_settings.get(label, {})}:
+            return
         if cfg == LOGO_DEFAULTS:
             self.project.logo_settings.pop(label, None)
         else:
@@ -2250,7 +2294,7 @@ class MainWindow(QMainWindow):
         if self.logo_workspace.inspector.label == label:
             self.logo_workspace.sync_selection(label)
         self.sheet_editor.commit_undo()
-        self.schedule_rebuild()
+        self.schedule_rebuild(logo_only=True)
 
     # ---- preview navigation ------------------------------------------------
 
@@ -2290,14 +2334,9 @@ class MainWindow(QMainWindow):
             return
         if self._render_worker and self._render_worker.isRunning():
             return
-        if self.build.errors:
-            r = QMessageBox.question(self, "Errors",
-                                     f"The sheet has {self.build.errors} errors. Render anyway?")
-            if r != QMessageBox.Yes:
-                self.tabs.setCurrentWidget(self.sheet_editor)
-                index = next((i for i, f in enumerate(self.sheet_editor.findings) if f.severity == "error"), 0)
-                self.sheet_editor.focus_error(index)
-                return
+        from .preexport_review import PreexportReview
+        if PreexportReview(self).exec() != QDialog.Accepted:
+            return
         if not self.project.output_dir:
             self.output_panel._browse()
             if not self.project.output_dir:

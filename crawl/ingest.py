@@ -563,6 +563,7 @@ def parse(rows: Sequence[Row], source: str = "", list_columns: int = 3, break_be
                                           column_gap=section.get('column_gap'), flow=flow,
                                           left_alignment=section.get('left_alignment','center'),
                                           right_alignment=section.get('right_alignment','center'),
+                                          column_layout=section.get('column_layout','auto'),
                                           sheet_columns=[column for column in range(3) if any(rows[r][column]
                                               for r in range(section['start']+bool(section.get('title',True)),min(n,section['end']+1)))] if flow=='sheet' else None,
                                           source_rows=source_rows if flow=='sheet' else None,

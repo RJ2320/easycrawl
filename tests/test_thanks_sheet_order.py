@@ -82,3 +82,33 @@ def test_new_paired_section_defaults_to_match_sheet_dialog(monkeypatch):
     monkeypatch.setattr(QDialog,'exec',accept)
     e.thanks_dialog();assert p.overrides[0]['flow']=='sheet'
     e.close()
+
+
+def test_three_thanks_columns_center_middle_with_unequal_name_widths():
+    from crawl.look import Look
+    from crawl.model import Crawl, Group, ListBlock
+    from crawl.layout import layout
+    look=Look()
+    block=ListBlock(names=['Alex Morgan','Middle','Jo'], columns=3, row=1, flow='across')
+    result=layout(Crawl(groups=[Group([block])]),look)
+    left,middle,right=result.lines
+    assert middle.x==look.center_x
+    assert abs((left.x+right.x)/2-look.center_x)<=.5
+    assert [line.text for line in result.lines]==block.names
+
+
+def test_equal_columns_match_between_sections_with_different_names():
+    from crawl.look import Look
+    from crawl.model import Crawl, Group, ListBlock
+    from crawl.layout import layout
+    look=Look()
+    for count in (3,4,5,6):
+        centers=[]
+        for names in (["Alex Morgan"]*count,["Jo"]*count):
+            block=ListBlock(names=names,columns=count,row=1,flow='across')
+            result=layout(Crawl(groups=[Group([block])]),look)
+            centers.append(sorted(set(line.x for line in result.lines)))
+        assert centers[0]==centers[1]
+        step=(look.list_width+look.list_column_gap)/count
+        expected=[round(look.center_x-look.list_width/2+(step-look.list_column_gap)/2+c*step) for c in range(count)]
+        assert centers[0]==expected

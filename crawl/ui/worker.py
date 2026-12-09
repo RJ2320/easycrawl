@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import copy
 import traceback
-from typing import Optional
 
 from PySide6.QtCore import QThread, Signal
 
-from .. import export, project as proj, render as render_mod
+from .. import export, project as proj
 from ..model import Crawl
 
 PREVIEW_WIDTH = 960      # px the preview strip is drawn at, whatever the delivery size
@@ -25,26 +24,41 @@ class RebuildWorker(QThread):
     done = Signal(object, object)   # (Build, PIL.Image preview)
     failed = Signal(str)
 
-    def __init__(self, project: proj.Project, crawl: Crawl, parent=None, logo_layers=None):
+    def __init__(self, project: proj.Project, crawl: Crawl, parent=None, logo_layers=None, preview_tiles=None):
         super().__init__(parent)
-        self.project = copy.deepcopy(project)
+        # Snapshot history is not used by layout/render and can be very large.
+        self.project = copy.deepcopy(project, {id(project.snapshots): []})
         self.crawl = copy.deepcopy(crawl)
         self.logo_layers = dict(logo_layers or {})
+        self.preview_tiles = dict(preview_tiles or {})
 
     def run(self):
         try:
             build = proj.prepare(self.project, self.crawl)
-            img = render_mod.render_preview(build.layout, self.project.look, preview_scale(self.project.look))
+            if self.isInterruptionRequested():
+                return
+            from .preview_cache import render_cached
+            img, build.preview_tiles = render_cached(build.layout, self.project.look, preview_scale(self.project.look), self.preview_tiles, self.isInterruptionRequested)
             from .logo_layers import key, prepare
             scale = preview_scale(self.project.look)
             build.logo_layers = {}
             for item in build.layout.logos:
+                if self.isInterruptionRequested():
+                    return
                 cache_key = key(item, scale)
                 cached = self.logo_layers.get(item.label)
                 if not cached or cached[0] != cache_key:
                     cached = (cache_key, prepare(item, scale))
                 build.logo_layers[item.label] = cached
-            self.done.emit(build, img)
+            if not self.isInterruptionRequested():
+                from .widgets import pil_to_qimage
+                from ..layout_checks import regions
+                build.preview_qimage = pil_to_qimage(img)
+                build.hit_regions = regions(build.layout, self.project.look)
+                if not self.isInterruptionRequested():
+                    self.done.emit(build, img)
+        except InterruptedError:
+            pass
         except Exception as e:  # surfaced in the status bar
             self.failed.emit(f"{e}\n{traceback.format_exc(limit=3)}")
 

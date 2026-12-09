@@ -60,6 +60,7 @@ class Look:
     legal_width: int = 2400      # wrap width for legal paragraphs
     logo_height: int = 300       # placeholder / scaled logo height
     logo_gap: int = 80           # vertical space around a logo (flex)
+    logo_spacing_mode: str = "consistent"  # legacy preserves pre-normalization manual compositions
     logo_balance: float = 0.85   # 0 = every logo the same height, 1 = the same area (see logos.py)
 
     # Rendering

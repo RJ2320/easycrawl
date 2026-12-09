@@ -291,8 +291,11 @@ def test_drag_logo_in_preview_and_logo_bar(app, tmp_path):
     win._debounce.stop()
     assert p.logo_settings['A']['invert'] is False and not win.preview.logo_bar.invert.isChecked()
 
-    # Reset drops the entry entirely; clicking empty space clears the selection.
+    # Appearance reset preserves placement; the separate transform reset clears it.
     win.preview.logo_bar.reset.click()
+    assert p.logo_settings['A']['scale'] == 1.5
+    assert p.logo_settings['A']['dx'] == round(96 / k)
+    win.preview.logo_bar._reset_transform()
     win._debounce.stop()
     assert 'A' not in p.logo_settings
     view.mousePressEvent(mouse(QEvent.MouseButtonPress, QPointF(3, 3)))
@@ -791,7 +794,10 @@ def test_logo_inspector_levels_and_auto(app, tmp_path):
     win.close()
 
 
-def test_export_button_becomes_cancel_and_cleans_up(app, tmp_path):
+def test_export_button_becomes_cancel_and_cleans_up(app, tmp_path, monkeypatch):
+    from crawl.ui.preexport_review import PreexportReview
+    from PySide6.QtWidgets import QDialog
+    monkeypatch.setattr(PreexportReview, "exec", lambda self: QDialog.Accepted)
     import shutil
     from PySide6.QtCore import QEventLoop, QTimer
     from crawl.ui.main_window import MainWindow

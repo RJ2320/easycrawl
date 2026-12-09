@@ -53,3 +53,33 @@ def test_logo_spacing_moves_all_following_text_together(tmp_path,monkeypatch):
     shifts=[new.y-old.y for new,old in zip(result.lines,original.lines) if new.row>=3]
     assert max(shifts)-min(shifts)<=1
     assert min(x.y for x in result.lines if x.row==7)>max(x.y for x in result.lines if x.row==6)
+
+
+def test_older_manual_logo_layout_retains_original_spacing_on_reload(tmp_path):
+    path=tmp_path/'logo.png'
+    Image.new('RGBA',(200,100),'white').save(path)
+    p=Project(rows=[['[Logo: A]','',''],['[Logo: B]','','']],logos={'A':str(path),'B':str(path)},
+              logo_settings={'B':{'dx':700,'dy':-460}})
+    saved=p.to_dict()
+    saved.pop('spacer_rows')
+    saved['look'].pop('logo_spacing_mode')
+    restored=Project.from_dict(saved)
+    assert restored.look.logo_spacing_mode=='legacy'
+    a,b=layout(load_crawl(restored),restored.look).logos
+    assert a.y==b.y  # Saved hand offsets placed the two logos on one line.
+    assert b.x-a.x==700
+    outfile=tmp_path/'legacy.crawl.json'
+    restored.save(str(outfile))
+    again=Project.load(str(outfile))
+    assert again.look.logo_spacing_mode=='legacy'
+    assert [(x.x,x.y) for x in layout(load_crawl(again),again.look).logos]==[(a.x,a.y),(b.x,b.y)]
+
+
+def test_modern_manual_logo_projects_keep_consistent_spacing():
+    p=Project(logo_settings={'A':{'dy':500}})
+    data=p.to_dict()
+    data['look'].pop('logo_spacing_mode')
+    assert Project.from_dict(data).look.logo_spacing_mode=='consistent'
+    data.pop('spacer_rows')
+    data['look']['logo_spacing_mode']='consistent'
+    assert Project.from_dict(data).look.logo_spacing_mode=='consistent'

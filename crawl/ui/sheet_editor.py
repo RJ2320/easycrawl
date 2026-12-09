@@ -311,7 +311,7 @@ class SheetEditor(QWidget):
     def _state(self):
         p = self.project
         return json.dumps([self.rows(), p.arrangements, p.overrides, p.logos, p.logo_settings,
-                           p.dismissed, p.import_notes, p.base_rows, self.table.change_marks, p.music_blocks, p.hidden_rows, p.base_hidden_rows, p.cell_formats, p.spacer_rows])
+                           p.dismissed, p.import_notes, p.base_rows, self.table.change_marks, p.music_blocks, p.hidden_rows, p.base_hidden_rows, p.cell_formats, p.spacer_rows, [p.look.logo_height, p.look.logo_balance]])
 
     def commit_undo(self, scope=None):
         """Record a step if anything undoable changed since the last one."""
@@ -342,13 +342,14 @@ class SheetEditor(QWidget):
             self._restore(self._redo.pop()[1])
 
     def _restore(self, state):
-        rows, arrangements_, overrides, logos, logo_settings, dismissed, notes, base_rows, marks, music_blocks, hidden_rows, base_hidden_rows, cell_formats, spacer_rows = json.loads(state)
+        rows, arrangements_, overrides, logos, logo_settings, dismissed, notes, base_rows, marks, music_blocks, hidden_rows, base_hidden_rows, cell_formats, spacer_rows, logo_sizing = json.loads(state)
         current = (self.table.currentRow(), self.table.currentColumn())
         p = self.project
         p.arrangements[:] = arrangements_
         p.overrides[:] = overrides
         p.cell_formats[:] = cell_formats
         p.spacer_rows[:] = spacer_rows
+        p.look.logo_height, p.look.logo_balance = logo_sizing
         p.music_blocks[:] = music_blocks
         p.hidden_rows[:] = hidden_rows
         p.base_hidden_rows[:] = base_hidden_rows
@@ -1472,7 +1473,7 @@ class SheetEditor(QWidget):
         width=_spin(1,100,' % of frame')
         inherited=round(100*self.project.look.list_width/self.project.look.width)
         width.setValue(current.get('width_percent',inherited) if current else 55)
-        width.setToolTip('Maximum width before names wrap. Columns fit their text and stay together instead of filling unused width.')
+        width.setToolTip('Equal columns fill this width. Compact columns fit the names; this width sets the wrapping limit.')
         gap=_spin(0,1000,' px')
         gap.setValue(current.get('column_gap',self.project.look.list_column_gap) if current else self.project.look.list_column_gap)
         left_alignment=QComboBox();right_alignment=QComboBox()
@@ -1504,20 +1505,35 @@ class SheetEditor(QWidget):
         title.toggled.connect(sync_columns)
         columns.valueChanged.connect(lambda *_:(left_alignment.setEnabled(columns.value()>1),right_alignment.setEnabled(columns.value()>1)))
         sync_columns()
-        form=QFormLayout();form.addRow('',title);form.addRow('Name columns',columns)
+        preset=QComboBox();preset.setObjectName('thanks_layout_preset')
+        for label,value in [('Automatic','auto'),('Equal columns','equal'),('Compact names','compact'),('Role / name alignment','inward')]:preset.addItem(label,value)
+        existing=current.get('column_layout','auto') if current else 'auto'
+        if current and current.get('left_alignment')=='right' and current.get('right_alignment')=='left' and existing!='equal':existing='inward'
+        preset.setCurrentIndex(preset.findData(existing))
+        diagram=QLabel()
+        diagram.setAlignment(Qt.AlignCenter)
+        def update_preset():
+            choice=preset.currentData()
+            if choice=='inward':
+                if flow.currentData()=='sheet' and source_column_count()!=2:flow.setCurrentIndex(flow.findData('across'))
+                columns.setValue(2)
+                left_alignment.setCurrentIndex(left_alignment.findData('right'))
+                right_alignment.setCurrentIndex(right_alignment.findData('left'))
+                gap.setValue(self.project.look.gutter)
+            elif choice in ('equal','compact'):
+                left_alignment.setCurrentIndex(left_alignment.findData('center'))
+                right_alignment.setCurrentIndex(right_alignment.findData('center'))
+            diagram.setText({'auto':'Automatic: paired names stay compact; 3+ columns use equal widths.',
+                'equal':'[  Name  ]     [  Name  ]     [  Name  ]',
+                'compact':'[Name]  [Name]  [Name]', 'inward':'Name →     ← Name'}[choice])
+        preset.currentIndexChanged.connect(update_preset)
+        update_preset()
+        form=QFormLayout();form.addRow('',title);form.addRow('Layout preset',preset);form.addRow('',diagram);form.addRow('Name columns',columns)
         form.addRow('Name order',flow)
-        form.addRow('Maximum section width',resettable(width,lambda:55,'thanks section width'))
+        form.addRow('Section width',resettable(width,lambda:55,'thanks section width'))
         form.addRow('Space between columns',resettable(gap,lambda:default_look(self.project).list_column_gap,'thanks column gap'))
         form.addRow('Left name column alignment',left_alignment)
         form.addRow('Right name column alignment',right_alignment)
-        face_center=QPushButton('Use role / name alignment')
-        face_center.setToolTip('Right-align the left names and left-align the right names using the same center gap as ordinary credits.')
-        def use_role_alignment():
-            left_alignment.setCurrentIndex(left_alignment.findData('right'))
-            right_alignment.setCurrentIndex(right_alignment.findData('left'))
-            gap.setValue(self.project.look.gutter)
-        face_center.clicked.connect(use_role_alignment)
-        form.addRow('',face_center)
         heading_format=QPushButton('Heading font and styling…')
         heading_format.setEnabled(title.isChecked());title.toggled.connect(heading_format.setEnabled)
         def format_heading():
@@ -1531,7 +1547,8 @@ class SheetEditor(QWidget):
         def accept():
             try:
                 self.apply_layout(selected,'thanks',title=title.isChecked(),columns=columns.value(),width_percent=width.value(),column_gap=gap.value(),flow=flow.currentData(),
-                                  left_alignment=left_alignment.currentData(),right_alignment=right_alignment.currentData())
+                                  left_alignment=left_alignment.currentData(),right_alignment=right_alignment.currentData(),
+                                  column_layout="compact" if preset.currentData()=="inward" else preset.currentData())
             except ValueError as error:
                 QMessageBox.information(dialog,'Cannot set thanks layout',str(error))
                 return

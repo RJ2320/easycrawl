@@ -14,6 +14,8 @@ class LogoCanvas(FrameView):
         super().__init__()
         self.selection = set()
         self.layers = {}
+        self.show_grid = False
+        self.grid_spacing = 100
 
     def set_selection(self, labels):
         self.selection = set(labels)
@@ -51,6 +53,8 @@ class LogoCanvas(FrameView):
         if event.button() != Qt.LeftButton or self.busy:
             return
         self.setFocus()
+        if self._begin_resize(event):
+            return
         logo = self.logo_at(event.position())
         toggle = bool(event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier | Qt.MetaModifier))
         already_selected = logo is not None and logo.label in self.selection
@@ -69,6 +73,8 @@ class LogoCanvas(FrameView):
         self._guides = []
 
     def mouseReleaseEvent(self, event):
+        if self._finish_resize():
+            return
         if self._press is None:
             return
         self._press = None
@@ -85,10 +91,28 @@ class LogoCanvas(FrameView):
         target = QRectF(ox, oy, w, h)
         painter.fillRect(target, Qt.black)
         painter.setClipRect(target)
+        if self.show_grid:
+            step = max(20, self.grid_spacing)
+            painter.setPen(QPen(QColor(255,255,255,35), 1))
+            for x in range(0, self.width_px+1, step):
+                painter.drawLine(QPointF(ox+x*k, oy), QPointF(ox+x*k, oy+h))
+            for y in range(0, self.height_px+1, step):
+                at = oy+(content_top+y)*k
+                painter.drawLine(QPointF(ox,at), QPointF(ox+w,at))
+            painter.setPen(QPen(QColor(theme.ACCENT),1,Qt.DashLine))
+            painter.drawLine(QPointF(ox+w/2,oy), QPointF(ox+w/2,oy+h))
+        painter.setPen(QPen(QColor(theme.ACCENT),1,Qt.DashLine))
+        for x in self.guide_x:
+            painter.drawLine(QPointF(ox+x*k,oy),QPointF(ox+x*k,oy+h))
+        for y in self.guide_y:
+            at=oy+(content_top+y)*k
+            painter.drawLine(QPointF(ox,at),QPointF(ox+w,at))
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
         for logo in self.logos:
             offset = self._drag if logo.label in self.selection else (0, 0)
             rect = self.logo_rect(logo, offset)
+            if logo.label == self.selected:
+                rect = self._resize_rect(rect)
             layer = self.layers.get(logo.label)
             if layer is not None:
                 painter.drawImage(rect, layer)
@@ -96,6 +120,7 @@ class LogoCanvas(FrameView):
                 painter.setPen(QPen(QColor(theme.ACCENT), 1.5))
                 painter.setBrush(Qt.NoBrush)
                 painter.drawRect(rect.adjusted(-2, -2, 2, 2))
+        painter.fillRect(self._resize_handle(), QColor(theme.ACCENT))
         painter.setPen(QPen(QColor(theme.ACCENT), 1, Qt.DashLine))
         for axis, value in self._guides:
             if axis == 'v':

@@ -102,6 +102,10 @@ class LogoWorkspace(QWidget):
         self.gap.setValue(120)
         grid=QWidget();grid_form=QFormLayout(grid)
         grid_form.addRow('Logos per row',self.columns)
+        self.row_counts = QLineEdit()
+        self.row_counts.setPlaceholderText('Automatic, or e.g. 4, 3, 3, 2')
+        self.row_counts.setToolTip('Optional logo count for each row, in artwork order. Each row spans the same width. Remaining logos use Logos per row. Clear to return to a regular grid.')
+        grid_form.addRow('Custom rows', self.row_counts)
         grid_form.addRow('Space between columns',self.gap)
         apply = QPushButton('Apply layout')
         library = QPushButton('Logo library…')
@@ -165,6 +169,9 @@ class LogoWorkspace(QWidget):
         self.single_row_action.setToolTip('Place up to six logos in one row. For larger blocks, use a custom grid.')
         self.layout_menu.addAction('Stacked',lambda:self._preset_grid(True))
         self.layout_menu.addSeparator()
+        self.match_width_action=self.layout_menu.addAction('Match selected widths',lambda:self.match_size('w'))
+        self.match_height_action=self.layout_menu.addAction('Match selected heights',lambda:self.match_size('h'))
+        self.layout_menu.addSeparator()
         advanced=QWidgetAction(self.layout_menu);advanced.setDefaultWidget(grid)
         self.layout_menu.addAction(advanced)
         self.layout_button=QToolButton()
@@ -174,6 +181,25 @@ class LogoWorkspace(QWidget):
         self.layout_button.setMenu(self.layout_menu)
         self.layout_button.setPopupMode(QToolButton.InstantPopup)
         tools.addWidget(self.layout_button)
+        self.grid_button = QToolButton()
+        self.grid_button.setText('Grid')
+        self.grid_button.setToolTip('Positioning grid for Arrange logos. Guides do not appear in exports.')
+        self.grid_button.setPopupMode(QToolButton.InstantPopup)
+        grid_menu = QMenu(self.grid_button)
+        self.grid_action = grid_menu.addAction('Show grid')
+        self.grid_action.setCheckable(True)
+        self.grid_action.toggled.connect(self._toggle_grid)
+        grid_menu.addAction('Grid spacing…', self._set_grid_spacing)
+        self.snap_action=grid_menu.addAction('Snap to grid')
+        self.snap_action.setCheckable(True)
+        self.snap_action.toggled.connect(lambda value:setattr(self.view,'snap_grid',value))
+        grid_menu.addAction('Edit positioning guides…',self._edit_guides)
+        grid_menu.addAction('Clear positioning guides',self._clear_guides)
+        self.grid_button.setMenu(grid_menu)
+        tools.addWidget(self.grid_button)
+        self.grid_button.setEnabled(False)
+        self.preview_mode.currentIndexChanged.connect(lambda *_: self.grid_button.setEnabled(self.preview_mode.currentData() == 'arrange'))
+
         apply.clicked.connect(lambda:(self.apply_grid(),self.layout_menu.close()))
         for title,entries in [('Align',[('Align left edges','left'),('Align horizontal centers','center_x'),
               ('Align right edges','right'),('Align top edges','top'),('Align vertical centers','center_y'),('Align bottom edges','bottom')]),
@@ -210,7 +236,52 @@ class LogoWorkspace(QWidget):
         self.inspector.auto_requested.connect(self.auto_requested)
         self.preview_mode.currentIndexChanged.connect(lambda *_:self.view_changed.emit())
 
+    def match_size(self, axis):
+        if self.view.busy:return
+        items=[item for item in self.view.logos if item.label in self.view.selection]
+        if len(items)<2:return
+        # Match the smallest selected dimension to avoid exceeding grid cells.
+        target=min(getattr(item,axis) for item in items)
+        from .. import logos
+        changes={}
+        for item in items:
+            cfg=self.project.logo_settings.get(item.label,{})
+            natural=logos.size(item.path,self.project.look.logo_height,self.project.look.logo_balance,1.,item.invert,item.black,cfg.get('crop'))
+            changes[item.label]={'scale':max(.05,min(10.,target/natural[0 if axis=='w' else 1]))}
+        self.batch_settings.emit(changes)
+
+    def _edit_guides(self):
+        value,accepted=QInputDialog.getText(self,'Positioning guides','Output pixels: vertical positions / horizontal positions (example: 960, 1920 / 500, 1000)',
+            text=', '.join(map(str,self.view.guide_x))+' / '+', '.join(map(str,self.view.guide_y)))
+        if not accepted:return
+        try:
+            x,y=value.split('/')
+            vertical=[int(v.strip()) for v in x.split(',') if v.strip()]
+            horizontal=[int(v.strip()) for v in y.split(',') if v.strip()]
+            if any(v<0 or v>self.view.width_px for v in vertical) or any(v<0 or v>self.view.height_px for v in horizontal):raise ValueError()
+        except ValueError:
+            QMessageBox.information(self,'Positioning guides','Enter comma-separated pixel positions with / between vertical and horizontal guides. Keep positions inside the canvas.')
+            return
+        self.view.guide_x,self.view.guide_y=vertical,horizontal
+        self.view.update()
+
+    def _clear_guides(self):
+        self.view.guide_x=[];self.view.guide_y=[];self.view.update()
+
+    def _toggle_grid(self, enabled):
+        self.view.show_grid = enabled
+        self.view.update()
+
+    def _set_grid_spacing(self):
+        value, accepted = QInputDialog.getInt(self, 'Grid spacing', 'Spacing in output pixels', self.view.grid_spacing, 20, 1000, 10)
+        if accepted:
+            self.view.grid_spacing = value
+            self.grid_action.setChecked(True)
+            self.view.update()
+
     def request_context(self):
+        if getattr(self, "_restoring_build", False):
+            return
         section=self.current()
         if not section:return
         selected=self.artwork.selectedItems()
@@ -237,7 +308,11 @@ class LogoWorkspace(QWidget):
             if self.artwork.currentItem():
                 self.artwork.scrollToItem(self.artwork.currentItem())
 
+    def _structure_key(self):
+        return (tuple(tuple(row) for row in self.editor.rows()), repr(self.project.arrangements), tuple(sorted(self.project.logos.items())))
+
     def refresh(self):
+        self._last_structure = self._structure_key()
         previous = self.current()
         selected = {item.text() for item in self.artwork.selectedItems()}
         sections, current = [], None
@@ -245,6 +320,10 @@ class LogoWorkspace(QWidget):
         for index, row in enumerate(self.editor.rows()):
             labels = ingest.logo_labels(row[0] or row[1]) if not row[2] else []
             if labels:
+                # Saved grid boundaries distinguish adjacent logo blocks even
+                # when only blank rows separate them.
+                if current and any(a.get('logo_grid') and (a['start'] == index or a['end'] == current['end']) for a in self.project.arrangements):
+                    current = None
                 if current is None:
                     current = dict(start=index, end=index, labels=[],heading=heading)
                     sections.append(current)
@@ -317,6 +396,7 @@ class LogoWorkspace(QWidget):
         self.artwork.blockSignals(False)
         self.columns.setValue(cfg.get('columns', 3))
         self.gap.setValue(cfg.get('gap', 120))
+        self.row_counts.setText(', '.join(map(str, cfg.get('logo_row_counts', []))))
         self.add_button.setToolTip(f"Add artwork after this block (row {section['end']+1})."
                           if section else 'Create a logo block at the selected spreadsheet row.')
         self._draw()
@@ -326,18 +406,9 @@ class LogoWorkspace(QWidget):
     def _preset_grid(self,stacked):
         section=self.current()
         if not section or len(section['labels'])<2:return
+        self.row_counts.clear()
         self.columns.setValue(1 if stacked else min(6,len(section['labels'])))
         self.apply_grid()
-
-    def _select(self, label):
-        self.view.select_logo(label)
-        self.sync_selection(label)
-
-    def _select_from_canvas(self, label):
-        matches = self.artwork.findItems(label, Qt.MatchExactly)
-        if matches:
-            self.artwork.setCurrentItem(matches[0])
-        self.sync_selection(label)
 
     def sync_selection(self, label):
         cfg = self.project.logo_settings.get(label, {})
@@ -345,7 +416,21 @@ class LogoWorkspace(QWidget):
 
     def set_build(self, build):
         self.build = build
-        self.refresh()
+        prepared = getattr(build, 'logo_layers', None)
+        if prepared is not None:
+            # Keep all prepared blocks, not only the one currently selected.
+            self._layer_cache = dict(prepared)
+        if getattr(self, '_last_structure', None) == self._structure_key():
+            self._draw()
+            self.sync_selection(self.inspector.label)
+            return
+        # Rebuilding after a move/resize is not a navigation request. Refresh
+        # controls without seeking first to the block start, then the selection.
+        self._restoring_build = True
+        try:
+            self.refresh()
+        finally:
+            self._restoring_build = False
 
     def _draw(self):
         section = self.current()
@@ -404,13 +489,21 @@ class LogoWorkspace(QWidget):
                                     'Remove or resize the overlapping spreadsheet arrangement before applying this logo grid.')
             return
         columns, gap = self.columns.value(), self.gap.value()
+        try:
+            counts = [int(value.strip()) for value in self.row_counts.text().split(',')] if self.row_counts.text().strip() else []
+            if any(value < 1 or value > 6 for value in counts) or sum(counts) > len(section['labels']):
+                raise ValueError()
+        except ValueError:
+            QMessageBox.information(self, 'Custom logo rows', 'Enter 1–6 logos per row, separated by commas (for example 4, 3, 3, 2). The total cannot exceed the logos in this block.')
+            return
+        widest = max([columns] + counts)
         width = min(self.project.look.width * .9, 2 * min(self.project.look.center_x,
                      self.project.look.width-self.project.look.center_x))
-        if (width-(columns-1)*gap)/columns < 200:
+        if (width-(widest-1)*gap)/widest < 200:
             QMessageBox.information(self, 'Columns too narrow', 'Reduce the column count or spacing.')
             return
         cfg = dict(old or {}, start=section['start'], end=section['end'], columns=columns,
-                   gap=gap, alignment='center', label='Logo layout', logo_grid=True)
+                   gap=gap, alignment='center', label='Logo layout', logo_grid=True, logo_row_counts=counts)
         if order is not None:
             cfg['logo_order'] = list(order)
         if old is None:
@@ -531,6 +624,8 @@ class LogoWorkspace(QWidget):
             button.setEnabled(any(label in labels and 0 <= i+direction < len(order)
                                   and order[i+direction] not in labels for i,label in enumerate(order)))
         for key,button in self.alignment_buttons.items():button.setEnabled(len(labels)>=(3 if key.startswith('distribute') else 2))
+        self.match_width_action.setEnabled(len(labels)>=2)
+        self.match_height_action.setEnabled(len(labels)>=2)
         self.set_gap_button.setEnabled(len(labels)==2)
         self.center_pair_button.setEnabled(len(labels)==2)
         self.sync_selection(next(iter(labels)) if len(labels) == 1 else '')

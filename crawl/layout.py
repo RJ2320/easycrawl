@@ -55,6 +55,7 @@ class LogoItem:
     mode: str = "original"
     row: int = 0
     ideal_y: Optional[float] = None
+    color: tuple = (1.0, 1.0, 1.0)
 
 
 @dataclass
@@ -306,7 +307,7 @@ def layout(crawl: Crawl, look: Look, flex: float = 1.0, column_width=None, align
                     item_y = y + (h - hh) // 2 + lg.dy
                     L.logos.append(LogoItem(lg.label, lg.path, int(round(x)) + lg.dx, item_y, w, hh, lg.invert,
                                             logos.ink_box(lg.path, lg.invert, lg.black, lg.crop), lg.dx, lg.dy,
-                                            lg.black, lg.white, lg.mode, b.row,pen+(h-hh)//2+lg.dy))
+                                            lg.black, lg.white, lg.mode, b.row,pen+(h-hh)//2+lg.dy, lg.color))
                     bottom = max(bottom, item_y + hh)
                     x += w + logo_gap
                 bottom = max(bottom, y + h)
@@ -364,7 +365,7 @@ def _normalize_logo_spacing(L,look,flex,units):
     boundaries do not accumulate rounding errors in the runtime solver.
     Manual Y nudges remain deliberate offsets inside the automatic layout.
     """
-    if not L.logos:return
+    if not L.logos or look.logo_spacing_mode == "legacy":return
     gap=look.logo_gap*flex;space=look.group_gap*flex
     offset=0.0;previous_bottom=None;previous_logo=False;previous_group=None
     pending=[];group_offsets={};tight_start=set();tight_end=set();positions={}
@@ -501,14 +502,19 @@ def _arranged_layout(crawl: Crawl, look: Look, flex: float) -> Layout:
             local_look.music_inline_gap = item.get('inline_gap', look.music_inline_gap)
         grid_group_start = len(result.groups)
         grid_top = round(pen)
+        row_counts = item.get('logo_row_counts', []) if item.get('logo_grid') else []
+        if any(type(count) is not int or not 1 <= count <= 6 for count in row_counts):
+            raise ValueError('Custom logo rows must contain counts from 1 to 6.')
+        row_index = 0
         batches=[];batch=[]
         for member in selected:
             if item.get('logo_grid') and all(isinstance(b,Spacer) for b in member.blocks):
-                if batch:batches.append(batch);batch=[]
+                if batch:batches.append(batch);batch=[];row_index+=1
                 batches.append([member])
             else:
                 batch.append(member)
-                if len(batch)==columns:batches.append(batch);batch=[]
+                target = row_counts[row_index] if row_index < len(row_counts) else columns
+                if len(batch)==target:batches.append(batch);batch=[];row_index+=1
         if batch:batches.append(batch)
         unit_start=len(units)
         for start,members in enumerate(batches):
@@ -517,6 +523,12 @@ def _arranged_layout(crawl: Crawl, look: Look, flex: float) -> Layout:
             y = round(pen)
             row_height = 0
             line_start,logo_start=len(result.lines),len(result.logos)
+            if row_counts and not all(isinstance(b, Spacer) for member in members for b in member.blocks):
+                width = int((full_width - (len(members) - 1) * gutter) / len(members))
+                if width < 200:
+                    raise ValueError('Custom logo rows are too narrow. Reduce the gap or logos per row.')
+                local_look.width = width
+                local_look.center_x = width / 2
             row_left = look.center_x - (len(members) * width + (len(members) - 1) * gutter) / 2
             for col, member in enumerate(members):
                 part = layout(Crawl(groups=[member], cell_formats=crawl.cell_formats, source_rows=crawl.source_rows),
@@ -589,16 +601,21 @@ def _list(L: Layout, b: ListBlock, look: Look, flex: float, pen: float, put, sty
                    else list(range(c * rows, min((c + 1) * rows, n))) for c in range(cols)]
     columns = [[lines_for('list',b.names[index],col_w,b.name_row(index),b.source_columns[index] if b.source_columns else None) if index is not None else [] for index in column]
                for column in indices]
-    # Width is a wrapping limit, not a command to spread short names apart.
-    # Fit each column to its widest rendered line, then centre the whole block.
+    # Paired lists fit their artwork; three or more columns use equal slots
+    # across the configured section width so independent sections line up.
     widths = [max((text.width(entry_styles[index], line) for index,entry in zip(indices[c],column)
                    if index is not None for line in entry), default=0) for c,column in enumerate(columns)]
-    left = look.center_x - (sum(widths) + (cols - 1) * gap) / 2
+    if b.column_layout not in ('auto','equal','compact'):
+        raise ValueError('Unknown names column layout.')
+    if b.column_layout == 'equal' or (b.column_layout == 'auto' and cols >= 3):
+        widths = [col_w] * cols
+    slots = widths
+    left = look.center_x - (sum(slots) + (cols - 1) * gap) / 2
     centres = []
-    for width in widths:
+    for width in slots:
         centres.append(int(round(left + width / 2)))
         left += width + gap
-    if cols==2 and b.left_alignment=='right' and b.right_alignment=='left':
+    if cols==2 and b.column_layout != 'equal' and b.left_alignment=='right' and b.right_alignment=='left':
         centres=[look.center_x-gap/2-widths[0]/2,look.center_x+gap/2+widths[1]/2]
     for r in range(rows):
         if r in centered:

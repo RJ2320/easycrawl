@@ -12,7 +12,7 @@ from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QPainter, QPain
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
                                QGroupBox, QHBoxLayout, QLabel, QMenu, QPushButton, QSlider, QSpinBox,
-                               QToolButton, QToolTip, QVBoxLayout, QWidget, QStyle)
+                               QToolButton, QToolTip, QVBoxLayout, QWidget, QWidgetAction, QStyle)
 
 from .. import fonts
 from . import theme
@@ -23,8 +23,9 @@ class ColorPicker(QPushButton):
     """Opaque RGB color with a swatch and editable hex value in the built-in picker."""
     changed = Signal(object)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, title="Font color"):
         super().__init__(parent)
+        self.title = title
         self.set_value((1.0,1.0,1.0))
         self.clicked.connect(self._choose)
 
@@ -37,10 +38,10 @@ class ColorPicker(QPushButton):
         swatch = QPixmap(18,18);swatch.fill(color)
         self.setIcon(QIcon(swatch))
         self.setText(color.name().upper())
-        self.setAccessibleName('Font color ' + color.name().upper())
+        self.setAccessibleName(self.title + ' ' + color.name().upper())
 
     def _choose(self):
-        color = QColorDialog.getColor(QColor.fromRgbF(*self._color),self,'Font color',QColorDialog.DontUseNativeDialog)
+        color = QColorDialog.getColor(QColor.fromRgbF(*self._color),self,self.title,QColorDialog.DontUseNativeDialog)
         if color.isValid():
             self.set_value((color.redF(),color.greenF(),color.blueF()))
             self.changed.emit(self.value())
@@ -283,7 +284,8 @@ def pil_to_qimage(img: Image.Image) -> QImage:
     if img.mode == "L":
         data = img.tobytes()
         return QImage(data, img.width, img.height, img.width, QImage.Format_Grayscale8).copy()
-    img = img.convert("RGB")
+    if img.mode != "RGB":
+        img = img.convert("RGB")
     data = img.tobytes()
     return QImage(data, img.width, img.height, img.width * 3, QImage.Format_RGB888).copy()
 
@@ -304,6 +306,9 @@ class _FrameViewMixin:
     """
 
     credit_selected = Signal(int, str, int, bool)
+    selection_changed = Signal(object)
+    group_moved = Signal(object, int, int)
+    logo_scaled = Signal(str, float)
     logo_selected = Signal(str)          # label, or "" when the selection is cleared
     logo_moved = Signal(str, int, int)   # label, dx, dy to add to its offset
     nudge = Signal(int)                  # arrow keys: frames to step
@@ -320,6 +325,9 @@ class _FrameViewMixin:
         self.hit_regions = []
         self.logos: list = []            # layout.LogoItem, in content px
         self.selected = ""
+        self.selection = set()
+        self._resizing = False
+        self._resize_factor = 1.0
         self._press: Optional[QPointF] = None
         self._drag = (0, 0)              # delivery px, shown until the rebuild lands
         self._guides: list = []          # ("v", x) / ("h", content y) snap lines, delivery px
@@ -335,6 +343,10 @@ class _FrameViewMixin:
         self.show_title_safe = False
         self.ratio_guides = []
         self.show_safe = False           # 90% action-safe box
+        self.snap_grid = False
+        self.grid_spacing = 100
+        self.guide_x = []
+        self.guide_y = []
         self.show_centre = False         # the column centre line
         self.centre_x = 1920
         self.busy = False                # a rebuild is pending: what's shown is stale
@@ -358,6 +370,9 @@ class _FrameViewMixin:
     def set_logos(self, logos):
         """New layout: positions are authoritative again, so drop any drag ghost."""
         self.logos = list(logos)
+        self.selection.intersection_update(lg.label for lg in self.logos)
+        self._resizing = False
+        self._resize_factor = 1.0
         self._drag = (0, 0)
         if self.selected and not any(lg.label == self.selected for lg in self.logos):
             self.selected = ""
@@ -365,6 +380,7 @@ class _FrameViewMixin:
         self.update()
 
     def select_logo(self, label: str):
+        self.selection = {label} if label else set()
         if label != self.selected:
             self.selected = label
             self._drag = (0, 0)
@@ -409,6 +425,18 @@ class _FrameViewMixin:
     def keyPressEvent(self, ev):
         big = 10 if ev.modifiers() & Qt.ShiftModifier else 1
         key = ev.key()
+        if self.selected and key in (Qt.Key_Left,Qt.Key_Right,Qt.Key_Up,Qt.Key_Down):
+            if self.busy:
+                return
+            dx = -big if key == Qt.Key_Left else big if key == Qt.Key_Right else 0
+            dy = -big if key == Qt.Key_Up else big if key == Qt.Key_Down else 0
+            labels = set(self.selection) or {self.selected}
+            if len(labels)>1 or hasattr(self, 'layers'):
+                self.group_moved.emit(labels,dx,dy)
+            else:
+                self.logo_moved.emit(self.selected,dx,dy)
+            ev.accept()
+            return
         if key == Qt.Key_Left:
             self.nudge.emit(-big)
         elif key == Qt.Key_Right:
@@ -442,22 +470,79 @@ class _FrameViewMixin:
         x,y = (pos.x()-ox)/k, (pos.y()-oy)/k-top
         return next((r for r in reversed(self.hit_regions) if r.contains(x,y)), None)
 
+    def _resize_handle(self):
+        item = self._selected_item()
+        if item is None or self.busy or len(getattr(self, 'selection', [self.selected])) != 1:
+            return QRectF()
+        rect = self._resize_rect(self.logo_rect(item))
+        return QRectF(rect.right()-5, rect.bottom()-5, 10, 10)
+
+    def _resize_rect(self, rect):
+        result = QRectF(rect)
+        result.setSize(QSize(int(round(rect.width()*self._resize_factor)), int(round(rect.height()*self._resize_factor))))
+        result.moveCenter(rect.center())
+        return result
+
+    def _begin_resize(self, ev):
+        if ev.button() == Qt.LeftButton and self._resize_handle().adjusted(-4,-4,4,4).contains(ev.position()) and not self._resize_handle().isEmpty():
+            self._resizing = True
+            self._press = ev.position()
+            self._resize_origin = self.logo_rect(self._selected_item())
+            self._resize_factor = 1.0
+            self.setCursor(Qt.SizeFDiagCursor)
+            return True
+        return False
+
+    def _finish_resize(self):
+        if not self._resizing:
+            return False
+        self._resizing = False
+        self._press = None
+        if abs(self._resize_factor-1) > .001:
+            self.logo_scaled.emit(self.selected, self._resize_factor)
+        self.update()
+        return True
+
     def mousePressEvent(self, ev):
+        if self._begin_resize(ev):
+            return
         if ev.button() != Qt.LeftButton:
             return
         self.setFocus()
         lg = self.logo_at(ev.position())
-        already_selected = lg is not None and lg.label == self.selected
+        toggle = bool(ev.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier | Qt.MetaModifier))
+        already_selected = lg is not None and lg.label in self.selection
+        selection = set(self.selection)
+        if toggle and lg:
+            selection.symmetric_difference_update({lg.label})
+        elif not already_selected:
+            selection = {lg.label} if lg else set()
         region = self.credit_at(ev.position())
         if region and region.row > 0:
             self.credit_selected.emit(region.row, region.target, region.column, False)
         self._drag = (0, 0)
-        self.select_logo(lg.label if lg else "")
-        self._press = ev.position() if already_selected else None
+        label = lg.label if lg and lg.label in selection else next(iter(selection), '')
+        self.select_logo(label)
+        self.selection = selection
+        self.selection_changed.emit(set(selection))
+        self._press = ev.position() if already_selected and not toggle else None
         self._drag_started = False
         self._guides = []
 
     def mouseMoveEvent(self, ev):
+        if self._resizing:
+            delta = ev.position()-self._press
+            if delta.manhattanLength() < QApplication.startDragDistance() and self._resize_factor == 1:
+                return
+            rect = self._resize_origin
+            vector = ev.position()-rect.center()
+            w,h = rect.width()/2,rect.height()/2
+            self._resize_factor = max(.05, min(10., (vector.x()*w+vector.y()*h)/max(1.,w*w+h*h)))
+            self.update()
+            return
+        if not self._resize_handle().isEmpty() and self._resize_handle().adjusted(-4,-4,4,4).contains(ev.position()) and self._press is None:
+            self.setCursor(Qt.SizeFDiagCursor)
+            return
         if self._press is None:
             self.setCursor(Qt.OpenHandCursor if self.logo_at(ev.position()) else
                            Qt.PointingHandCursor if self.credit_at(ev.position()) else Qt.ArrowCursor)
@@ -493,6 +578,12 @@ class _FrameViewMixin:
         # (offset that achieves the alignment, guide position)
         xs = [(-sel.dx, cx - sel.dx), (self.width_px / 2 - cx, self.width_px / 2)]
         ys = [(-sel.dy, cy - sel.dy)]
+        xs += [(value-cx,value) for value in self.guide_x]
+        ys += [(value-cy,value) for value in self.guide_y]
+        if self.snap_grid:
+            step = max(20,self.grid_spacing)
+            xs.append((round((sel.x+dx)/step)*step-sel.x,round((sel.x+dx)/step)*step))
+            ys.append((round((sel.y+dy)/step)*step-sel.y,round((sel.y+dy)/step)*step))
         for o in others:
             xs += [(o.x + o.w / 2 - cx, o.x + o.w / 2), (o.x - sel.x, o.x), (o.x + o.w - sel.x - sel.w, o.x + o.w)]
             ys += [(o.y + o.h / 2 - cy, o.y + o.h / 2), (o.y - sel.y, o.y), (o.y + o.h - sel.y - sel.h, o.y + o.h)]
@@ -510,6 +601,8 @@ class _FrameViewMixin:
         return dx, dy
 
     def mouseReleaseEvent(self, ev):
+        if self._finish_resize():
+            return
         if self._press is None:
             return
         self._press = None
@@ -518,7 +611,10 @@ class _FrameViewMixin:
         self.update()
         if self._drag != (0, 0) and self.selected:
             # Keep showing the ghost until set_logos() delivers the new layout.
-            self.logo_moved.emit(self.selected, *self._drag)
+            if len(self.selection) > 1:
+                self.group_moved.emit(set(self.selection), *self._drag)
+            else:
+                self.logo_moved.emit(self.selected, *self._drag)
 
     # ---- paint -------------------------------------------------------------
 
@@ -548,10 +644,10 @@ class _FrameViewMixin:
                     p.drawRoundedRect(rect.adjusted(-3,-2,3,2),3,3)
                 p.restore()
             sel = self._selected_item()
-            if sel is not None:
+            for sel in [lg for lg in self.logos if lg.label in self.selection or lg.label == self.selected]:
                 here = self.logo_rect(sel)
-                moved = self.logo_rect(sel, self._drag)
-                if self._drag != (0, 0):
+                moved = self._resize_rect(self.logo_rect(sel, self._drag))
+                if self._drag != (0, 0) or self._resize_factor != 1:
                     # Lift the logo out of the strip and show it where it is being dropped.
                     s = self.scale
                     p.fillRect(here, Qt.black)
@@ -560,6 +656,7 @@ class _FrameViewMixin:
                 p.setPen(QPen(QColor(theme.ACCENT), 1.5))
                 p.setBrush(Qt.NoBrush)
                 p.drawRect(moved.adjusted(-2, -2, 2, 2))
+                p.fillRect(self._resize_handle(), QColor(theme.ACCENT))
                 p.setPen(QPen(theme.color(theme.ACCENT, 170), 1, Qt.DashLine))
                 for axis, at in self._guides:
                     if axis == "v":
@@ -641,7 +738,7 @@ class _FrameViewMixin:
         p.drawText(r, Qt.AlignCenter, label)
 
 
-LOGO_DEFAULTS = {"invert": False, "scale": 1.0, "dx": 0, "dy": 0, "black": 0, "white": 100, "mode": "original"}
+LOGO_DEFAULTS = {"invert": False, "scale": 1.0, "dx": 0, "dy": 0, "black": 0, "white": 100, "mode": "original", "color": [1.0, 1.0, 1.0]}
 SNAP_PX = 7   # display px within which a dragged logo snaps to an alignment
 
 
@@ -666,27 +763,44 @@ class LogoBar(QFrame):
         self.scale = _spin(5, 1000, " %")
         for widget in (self.dx, self.dy, self.scale):
             widget.setFixedWidth(84)
-        self.greyscale = QCheckBox("Greyscale")
-        self.greyscale.setToolTip("Remove color from this logo in the preview and final export, preserving transparency.")
-        self.invert = QCheckBox("Invert")
-        self.invert.setToolTip("Flip the artwork's colours — for a dark logo on the black crawl.")
-        self.reset = QToolButton()
-        self.reset.setText("Reset")
-        self.reset.setProperty("flat", True)
-        self.reset.setToolTip("Back to the automatic position, size and colours.")
-        # Levels, applied after Invert: anything darker than Black becomes black
-        # (so a not-quite-black background disappears), anything brighter than
-        # White becomes full brightness.
+        self.mode = QComboBox()
+        for title, value in (("Original", "original"), ("Grayscale", "grayscale"), ("Solid color", "solid")):
+            self.mode.addItem(title, value)
+        self.color = ColorPicker(title="Logo color")
+        self.mode.setToolTip("Keep the artwork's colors, remove color, or use one solid color.")
+        self.invert = QCheckBox("Invert light/dark")
+        self.invert.setToolTip("Reverse light and dark before cleaning the background and brightening the logo.")
         self.black = _spin(0, 95, " %")
         self.white = _spin(5, 100, " %")
-        self.black.setToolTip("Black point. Raise it until a dark background box disappears.")
-        self.white.setToolTip("White point. Lower it to brighten a dull or grey logo.")
+        self.clean = QSlider(Qt.Horizontal)
+        self.clean.setRange(0, 95)
+        self.brighten = QSlider(Qt.Horizontal)
+        self.brighten.setRange(0, 95)
+        for slider in (self.clean, self.brighten):
+            slider.setMaximumWidth(120)
+            slider.setMinimumWidth(55)
+        self.clean.setToolTip("Raise to remove a dark background. Too much can remove fine detail.")
+        self.brighten.setToolTip("Raise to make gray artwork brighter. Too much can remove shading.")
         self.auto = QToolButton()
         self.auto.setText("Auto")
-        self.auto.setProperty("flat", True)
-        self.auto.setToolTip("Set the black point from the artwork's background (its corners).")
-        for widget in (self.black, self.white):
-            widget.setFixedWidth(76)
+        self.auto.setToolTip("Clean a dark background using the artwork's corners.")
+        self.advanced = QToolButton()
+        self.advanced.setText("Advanced levels")
+        menu = QMenu(self.advanced)
+        panel = QWidget()
+        form = QFormLayout(panel)
+        form.addRow("Black point", self.black)
+        form.addRow("White point", self.white)
+        action = QWidgetAction(menu)
+        action.setDefaultWidget(panel)
+        menu.addAction(action)
+        menu.addSeparator()
+        menu.addAction("Reset size and position", self._reset_transform)
+        self.advanced.setMenu(menu)
+        self.advanced.setPopupMode(QToolButton.InstantPopup)
+        self.reset = QToolButton()
+        self.reset.setText("Reset appearance")
+        self.reset.setToolTip("Reset color and levels; keep size, position and crop.")
 
         def captioned(row, text_, widget):
             caption = QLabel(text_)
@@ -702,59 +816,87 @@ class LogoBar(QFrame):
             captioned(place, text_, widget)
         tone = QHBoxLayout()
         tone.setSpacing(6)
-        tone.addWidget(self.invert)
-        tone.addWidget(self.greyscale)
-        tone.addSpacing(6)
-        captioned(tone, "Black", self.black)
-        captioned(tone, "White", self.white)
+        captioned(tone, "Clean background", self.clean)
         tone.addWidget(self.auto)
+        captioned(tone, "Brighten logo", self.brighten)
         tone.addStretch(1)
-        tone.addWidget(self.reset)
+        tone.addWidget(self.advanced)
+        colors = QHBoxLayout()
+        colors.setSpacing(6)
+        captioned(colors, "Logo color", self.mode)
+        colors.addWidget(self.color)
+        colors.addWidget(self.invert)
+        colors.addStretch(1)
+        colors.addWidget(self.reset)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 6, 8, 6)
         lay.setSpacing(4)
         lay.addLayout(place)
         lay.addLayout(tone)
+        lay.addLayout(colors)
         for widget in (self.dx, self.dy, self.scale, self.black, self.white):
             widget.valueChanged.connect(self._emit)
         self.invert.toggled.connect(self._emit)
-        self.greyscale.toggled.connect(self._emit)
-        self.reset.clicked.connect(lambda: (self.load(self.label, {}), self._emit()))
+        self.mode.currentIndexChanged.connect(self._emit)
+        self.color.changed.connect(self._emit)
+        self.clean.valueChanged.connect(self.black.setValue)
+        self.brighten.valueChanged.connect(lambda value: self.white.setValue(100 - value))
+        self.reset.clicked.connect(self._reset_appearance)
         self.auto.clicked.connect(lambda: self.label and self.auto_requested.emit(self.label))
-        self._controls = (self.dx, self.dy, self.scale, self.invert, self.greyscale, self.black, self.white, self.auto, self.reset)
+        self._controls = (self.dx, self.dy, self.scale, self.invert, self.mode, self.color, self.clean, self.brighten, self.black, self.white, self.auto, self.reset, self.advanced)
         self.load("", {})
         self.hide()
 
     def load(self, label: str, cfg: dict):
         self.label = label
         cfg = {**LOGO_DEFAULTS, **(cfg or {})}
-        widgets = (self.dx, self.dy, self.scale, self.invert, self.greyscale, self.black, self.white)
+        widgets = (self.dx, self.dy, self.scale, self.invert, self.mode, self.black, self.white, self.clean, self.brighten)
         for widget in widgets:
             widget.blockSignals(True)
-        self.name.setText(label)
+        self.name.setText(label or "Select a logo to adjust")
         self.black.setValue(int(cfg["black"]))
         self.white.setValue(int(cfg["white"]))
         self.dx.setValue(int(cfg["dx"]))
         self.dy.setValue(int(cfg["dy"]))
         self.scale.setValue(int(round(float(cfg["scale"]) * 100)))
         self.invert.setChecked(bool(cfg["invert"]))
-        self.greyscale.setChecked(cfg["mode"] == "grayscale")
+        self.mode.setCurrentIndex(max(0, self.mode.findData(cfg["mode"])))
+        self.color.set_value(cfg["color"])
+        self.clean.setValue(self.black.value())
+        self.brighten.setValue(100 - self.white.value())
         for widget in widgets:
             widget.blockSignals(False)
         for widget in self._controls:
             widget.setEnabled(bool(label))
+        self.color.setEnabled(bool(label) and self.mode.currentData() == "solid")
 
     def values(self) -> dict:
         # The white point stays above the black point, or the logo would vanish.
         black = self.black.value()
-        return {"invert": self.invert.isChecked(), "mode": "grayscale" if self.greyscale.isChecked() else "original",
+        return {"invert": self.invert.isChecked(), "mode": self.mode.currentData(), "color": list(self.color.value()),
                 "scale": self.scale.value() / 100,
                 "dx": self.dx.value(), "dy": self.dy.value(),
                 "black": black, "white": max(self.white.value(), black + 2)}
 
+    def _reset_appearance(self):
+        if self.label:
+            cfg = self.values()
+            cfg.update({key: LOGO_DEFAULTS[key] for key in ("invert", "mode", "color", "black", "white")})
+            self.load(self.label, cfg)
+            self._emit()
+
+    def _reset_transform(self):
+        if self.label:
+            cfg = self.values()
+            cfg.update(dx=0, dy=0, scale=1.0)
+            self.load(self.label, cfg)
+            self._emit()
+
     def _emit(self, *_):
         if self.label:
-            self.changed.emit(self.label, self.values())
+            cfg = self.values()
+            self.load(self.label, cfg)
+            self.changed.emit(self.label, cfg)
 
 
 class Timeline(QSlider):
@@ -1039,10 +1181,10 @@ class PreviewPanel(QWidget):
 
     def load(self, strip: Image.Image, scale: float, width_px: int, height_px: int,
              speed: int, head: int, total_frames: int, fps: float,
-             panels: List[Tuple[int, int]], tc: Callable[[int], str]):
+             panels: List[Tuple[int, int]], tc: Callable[[int], str], prepared_image=None):
         self.fps = fps
         self._tc = tc
-        self.view.set_strip(pil_to_qimage(strip), scale, width_px, height_px, speed, head, panels)
+        self.view.set_strip(prepared_image if prepared_image is not None else pil_to_qimage(strip), scale, width_px, height_px, speed, head, panels)
         keep = min(self.slider.value(), total_frames - 1)
         self.slider.setRange(0, max(0, total_frames - 1))
         self.slider.setValue(keep)

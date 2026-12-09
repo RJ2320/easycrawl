@@ -92,12 +92,15 @@ def ink_box(path: Optional[str], invert: bool = False, black: float = 0.0, crop=
         return None
 
 
-def auto_black(path: Optional[str], invert: bool = False) -> float:
+def auto_black(path: Optional[str], invert: bool = False, crop=None) -> float:
     """A black point (0..1) that just crushes the artwork's background, read
     from its corners. 0 for artwork with transparency or a background that is
     already black, or one too bright to be a background to remove."""
     try:
         with Image.open(path) as im:
+            if crop:
+                box = ink_box(path, crop=crop)
+                im = im.crop(box)
             a = np.asarray(im.convert("RGBA"))
     except Exception:
         return 0.0
@@ -132,3 +135,23 @@ def size(path: Optional[str], base_height: float, balance: float, scale: float =
     h = balanced_height(base_height, r, balance if path and ink_box(path, invert, black) else 0.0) * scale
     h = max(1, int(round(h)))
     return max(1, int(round(h * r))), h
+
+
+def apply_color(image, mode="original", color=(1.0, 1.0, 1.0), *, transparent=None):
+    """Apply logo color after levels, keeping transparent artwork's silhouette."""
+    alpha = image.getchannel("A")
+    if mode == "grayscale":
+        gray = image.convert("L")
+        return Image.merge("RGBA", (gray, gray, gray, alpha))
+    if mode == "solid":
+        rgb = tuple(round(max(0.0, min(1.0, float(c))) * 255) for c in color)
+        result = Image.new("RGBA", image.size, (*rgb, 255))
+        if transparent if transparent is not None else alpha.getextrema()[0] < 250:
+            result.putalpha(alpha)
+        else:
+            # An opaque black background must remain black, not become a box.
+            from PIL import ImageChops
+            result = ImageChops.multiply(result, image.convert("L").convert("RGBA"))
+            result.putalpha(alpha)
+        return result
+    return image

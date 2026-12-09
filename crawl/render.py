@@ -14,6 +14,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable, List, Optional
 
+import os
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw
 
@@ -25,7 +26,7 @@ FORMATS = ("rgba8", "luma16")
 
 
 def render_panel(L: Layout, look: Look, top: int, bottom: int, scale: float = 1.0,
-                 supersample: int = 1, colour: bool = True) -> Image.Image:
+                 supersample: int = 1, colour: bool = True, logo_cache=None) -> Image.Image:
     """Return an 'RGBA' (colour=True) or 'L' image of content rows [top, bottom)."""
     ss = max(1, int(supersample))
     s = scale * ss
@@ -52,7 +53,7 @@ def render_panel(L: Layout, look: Look, top: int, bottom: int, scale: float = 1.
             _draw_text(dc, font, st, ln, x, y, s, fill)
 
     for lg in L.logos_in(top, bottom):
-        _draw_logo(matte, rgb, lg, top, s, look)
+        _draw_logo(matte, rgb, lg, top, s, look, logo_cache)
 
     if ss > 1:
         size = (max(1, int(round(look.width * scale))), max(1, int(round((bottom - top) * scale))))
@@ -94,13 +95,25 @@ def _draw_text(d: ImageDraw.ImageDraw, font, st, ln: Line, x: float, y: float, s
         x += a
 
 
-def _draw_logo(matte: Image.Image, rgb: Optional[Image.Image], lg: LogoItem, top: int, s: float, look: Look):
+def _draw_logo(matte: Image.Image, rgb: Optional[Image.Image], lg: LogoItem, top: int, s: float, look: Look, cache=None):
     x, y = int(round(lg.x * s)), int(round((lg.y - top) * s))
     w, h = max(1, int(round(lg.w * s))), max(1, int(round(lg.h * s)))
     if lg.path:
         try:
+            cache_key = None
+            if cache is not None:
+                stat = os.stat(lg.path)
+                cache_key = (lg.path, stat.st_mtime_ns, stat.st_size, tuple(lg.crop or ()), w, h, lg.invert, lg.black, lg.white, lg.mode, tuple(lg.color))
+                cached = cache.get(cache_key)
+                if cached is not None:
+                    colour_image, a, m = cached
+                    matte.paste(m, (x,y), a)
+                    if rgb:
+                        rgb.paste(colour_image, (x,y), a)
+                    return
             with Image.open(lg.path) as im:
                 im = im.convert("RGBA")
+                transparent = im.getchannel("A").getextrema()[0] < 250
                 if lg.crop:
                     im = im.crop(lg.crop)
                 im = im.resize((w, h), Image.LANCZOS)
@@ -108,12 +121,14 @@ def _draw_logo(matte: Image.Image, rgb: Optional[Image.Image], lg: LogoItem, top
                     r, g, b, alpha = im.split()
                     im = Image.merge("RGBA", (*ImageChops.invert(Image.merge("RGB", (r, g, b))).split(), alpha))
                 im = logos.apply_levels(im, lg.black, lg.white)
-                if lg.mode == "grayscale":
-                    gray = im.convert("L")
-                    im = Image.merge("RGBA", (gray, gray, gray, im.getchannel("A")))
+                im = logos.apply_color(im, lg.mode, lg.color, transparent=transparent)
                 lum = im.convert("L")
                 a = im.split()[3]
                 m = Image.fromarray((np.asarray(lum, np.uint16) * np.asarray(a, np.uint16) // 255).astype(np.uint8))
+                if cache is not None and w*h*5 <= 32*1024*1024:
+                    while cache and sum(value[0].width*value[0].height*5 for value in cache.values())+w*h*5 > 32*1024*1024:
+                        cache.pop(next(iter(cache)))
+                    cache[cache_key] = (im.convert('RGB'), a, m)
                 matte.paste(m, (x, y), a)
                 if rgb:
                     rgb.paste(im.convert("RGB"), (x, y), a)

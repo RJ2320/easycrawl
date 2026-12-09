@@ -8,6 +8,8 @@ pipeline that turns it into a finished movie.
 
 from __future__ import annotations
 
+import hashlib
+import tempfile
 import json
 import os
 import shutil
@@ -25,6 +27,8 @@ from .look import Look
 from .model import Crawl, LogoRow
 from .timing import Solution, Timing
 
+PROJECT_FORMAT_VERSION = 1
+LAYOUT_VERSION = 1
 PROJECT_SUFFIX = ".crawl.json"
 ASSETS_SUFFIX = "_assets"
 
@@ -51,6 +55,8 @@ def _absolute(path: str, base: str) -> str:
 
 @dataclass
 class Project:
+    project_format_version: int = PROJECT_FORMAT_VERSION
+    layout_version: int = LAYOUT_VERSION
     source: str = ""
     # Where the sheet came from, if it was a Google Sheets link: refreshes re-download it.
     source_url: str = ""
@@ -102,7 +108,7 @@ class Project:
     # Named project states; their payload excludes this history to avoid recursion.
     snapshots: List[dict] = field(default_factory=list)
 
-    _SIMPLE = ("source", "source_url", "google_sheet_master", "sheet", "columns", "start_row", "list_columns", "max_panel",
+    _SIMPLE = ("project_format_version", "layout_version", "source", "source_url", "google_sheet_master", "sheet", "columns", "start_row", "list_columns", "max_panel",
                "output_dir", "basename", "timestamp_output", "version_output", "codec", "alpha", "write_fusion", "write_report", "fmt", "logos", "logo_settings", "rows", "arrangements",
                "overrides", "cell_formats", "spacer_rows", "music_blocks", "dismissed", "import_notes", "base_rows", "hidden_rows", "base_hidden_rows", "snapshots", "import_history")
 
@@ -156,12 +162,25 @@ class Project:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Project":
+        for field_name, supported in (("project_format_version", PROJECT_FORMAT_VERSION), ("layout_version", LAYOUT_VERSION)):
+            version = d.get(field_name, 0)
+            if type(version) is not int or version < 0:
+                raise ValueError("Invalid project compatibility version.")
+            if version > supported:
+                raise ValueError("This project was saved by a newer EasyCrawl version. Update EasyCrawl before opening it; the file has not been changed.")
         p = cls()
         for k in cls._SIMPLE:
             if k in d:
                 setattr(p, k, d[k])
         if "look" in d:
             p.look = Look.from_dict(d["look"])
+        # Explicit spacer rows and consistent logo spacing were introduced
+        # together. Earlier hand-positioned projects used the original gaps
+        # as part of their composition; preserve that coordinate system.
+        if ("logo_spacing_mode" not in d.get("look", {}) and "spacer_rows" not in d
+                and any(cfg.get("dx", 0) or cfg.get("dy", 0) for cfg in p.logo_settings.values())):
+            p.look.logo_spacing_mode = "legacy"
+
         if "timing" in d:
             p.timing = Timing.from_dict(d["timing"])
         return p
@@ -215,12 +234,44 @@ class Project:
         self._map_paths(d, base, _portable)
         for snapshot in d["snapshots"]:
             self._map_paths(snapshot["state"], base, _portable)
-        Path(path).write_text(json.dumps(d, indent=2),encoding='utf-8')
+        target = Path(path)
+        if target.exists():
+            original = target.read_bytes()
+            previous = json.loads(original.decode('utf-8-sig'))
+            if previous.get('project_format_version',0)>PROJECT_FORMAT_VERSION or previous.get('layout_version',0)>LAYOUT_VERSION:
+                raise ValueError('This file belongs to a newer EasyCrawl version. Save to a different filename.')
+            if previous.get('project_format_version', 0) < PROJECT_FORMAT_VERSION or previous.get('layout_version', 0) < LAYOUT_VERSION:
+                folder = target.parent / 'Compatibility backups'
+                folder.mkdir(exist_ok=True)
+                backup = folder / (target.stem + '-' + hashlib.sha256(original).hexdigest()[:12] + '.json')
+                if not backup.exists():
+                    backup.write_bytes(original)
+        # Atomic replacement leaves the last saved project intact if writing fails.
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=base, delete=False, suffix='.tmp') as handle:
+                temporary = handle.name
+                handle.write(json.dumps(d, indent=2))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, target)
+        finally:
+            if temporary and os.path.exists(temporary):
+                os.unlink(temporary)
 
     @classmethod
     def load(cls, path: str) -> "Project":
         data = json.loads(Path(path).read_text(encoding='utf-8-sig'))
         p = cls.from_dict(data)
+        upgrade = data.get('project_format_version', 0) < PROJECT_FORMAT_VERSION or data.get('layout_version', 0) < LAYOUT_VERSION
+        p.project_format_version = PROJECT_FORMAT_VERSION
+        p.layout_version = LAYOUT_VERSION
+        if upgrade:
+            # Capture stored data without opening a source file before relative
+            # paths and missing assets have been repaired.
+            state=copy.deepcopy({key:value for key,value in p.to_dict().items() if key!='snapshots'})
+            p.snapshots.append({'id':uuid4().hex,'name':'Before compatibility update',
+                                'created_at':datetime.now(timezone.utc).isoformat(),'state':state})
         base = os.path.dirname(os.path.abspath(path))
         p.source = _absolute(p.source, base)
         p.output_dir = _absolute(p.output_dir, base)
@@ -231,6 +282,8 @@ class Project:
         for snapshot in p.snapshots:
             cls._map_paths(snapshot["state"], base, _absolute)
         p.load_notes = p._repair(base)
+        if upgrade:
+            p.load_notes.insert(0, 'Compatibility checked. A version snapshot preserves this project before the update. On saving, the original file will also be kept in Compatibility backups.')
         if "hidden_rows" not in data:
             p._recover_hidden_rows()
         return p
@@ -370,7 +423,8 @@ def crawl_from_rows(project: Project, rows) -> Crawl:
         cfg = project.logo_settings.get(lg.label)
         if cfg:
             lg.crop = tuple(cfg["crop"]) if cfg.get("crop") else None
-            lg.mode = "grayscale" if cfg.get("mode") == "grayscale" else "original"
+            lg.mode = cfg.get("mode") if cfg.get("mode") in ("grayscale", "solid") else "original"
+            lg.color = tuple(cfg.get("color", (1.0, 1.0, 1.0)))
             lg.invert = bool(cfg.get("invert", False))
             lg.scale = max(0.05, float(cfg.get("scale", 1.0)))
             lg.dx, lg.dy = int(cfg.get("dx", 0)), int(cfg.get("dy", 0))

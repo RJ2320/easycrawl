@@ -119,7 +119,8 @@ def needs_colour(look: Look, L: Optional[Layout] = None) -> bool:
         return True
     if L and any(line.text_style and tuple(line.text_style.color) != (1, 1, 1) for line in L.lines):
         return True
-    return bool(L) and any(lg.path and _is_chromatic(lg.path) for lg in L.logos)
+    return bool(L) and any(lg.path and ((lg.mode == "solid" and len(set(lg.color)) > 1) or
+                                      (lg.mode == "original" and _is_chromatic(lg.path))) for lg in L.logos)
 
 
 def export_movie(L: Layout, look: Look, sol: Solution, timing: Timing, out_path: str,
