@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.3.25
+
+- Adjust logo background, brightness and solid color with live preview. Reset appearance independently of placement.
+- Resize and align logos with handles, grids, guides and custom row counts.
+- Speed up preview updates and preserve placement in older projects with compatibility backups.
+- Choose equal or compact name columns and review export settings and warnings before rendering.
+- Keep the original text anchor when rendering a single run of small caps.
+
 - Crop selected logo artwork with a live preview and reset control.
 - Select logos before dragging, with a movement threshold to prevent accidental nudges.
 - Export the current preview frame as PNG or JPEG.

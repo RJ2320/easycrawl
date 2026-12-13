@@ -69,7 +69,13 @@ def render_panel(L: Layout, look: Look, top: int, bottom: int, scale: float = 1.
 
 def _draw_text(d: ImageDraw.ImageDraw, font, st, ln: Line, x: float, y: float, s: float, fill):
     parts = list(text.glyph_runs(st, ln.text))
-    if len(parts) > 1 or (parts and parts[0][1] != ln.text):
+    # A single transformed run can use the original anchor directly. Moving
+    # it to a calculated left edge can change subpixel rounding across fonts.
+    if len(parts) == 1 and parts[0][1] != ln.text:
+        part_style, value = parts[0]
+        part = Line(value, ln.style, 0, 0, ln.anchor)
+        return _draw_text(d, text.font_for(part_style, s), part_style, part, x, y, s, fill)
+    if len(parts) > 1:
         total = text.width(st, ln.text, s)
         if ln.anchor[0] == "m":
             x -= total / 2
