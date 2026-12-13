@@ -34,3 +34,10 @@ Name: "{autoprograms}\EasyCrawl"; Filename: "{app}\EasyCrawl.exe"; AppUserModelI
 Name: "{autodesktop}\EasyCrawl"; Filename: "{app}\EasyCrawl.exe"; Tasks: desktopicon; AppUserModelID: "easycrawl.EasyCrawl"
 [Run]
 Filename: "{app}\EasyCrawl.exe"; Description: "Open EasyCrawl"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\EasyCrawl.exe"; Flags: nowait skipifnotsilent; Check: IsAppUpdate
+
+[Code]
+function IsAppUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:EasyCrawlUpdate|0}') = '1';
+end;

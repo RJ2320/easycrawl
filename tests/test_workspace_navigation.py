@@ -33,3 +33,29 @@ def test_collapsed_styles_keep_controls_and_update_summary():
     disclosure.button.setChecked(False)
     assert editor.isHidden() and p.look.name.size==72
     disclosure.close()
+
+
+def test_toolbar_fits_empty_and_narrow_credits_pane(qt_application_lifetime):
+    from types import SimpleNamespace
+    from PySide6.QtWidgets import QAbstractButton
+    project = Project()
+    editor = SheetEditor(project)
+    nav = WorkspaceNavigation(SimpleNamespace(project=project, sheet_editor=editor))
+    assert nav.logos.isHidden() and not nav.format.isEnabled()
+    pane = QWidget()
+    pane.setMinimumWidth(440)
+    layout = QVBoxLayout(pane)
+    layout.setContentsMargins(0,0,0,0)
+    layout.addWidget(nav)
+    layout.addStretch()
+    pane.show()
+    for width in (619, 440, 800):
+        pane.resize(width, 170)
+        for _ in range(3):
+            qt_application_lifetime.processEvents()
+        for button in nav.findChildren(QAbstractButton):
+            if button.isVisible():
+                assert button.width() >= button.sizeHint().width()
+                assert nav.rect().contains(button.geometry())
+    pane.close()
+    editor.close()

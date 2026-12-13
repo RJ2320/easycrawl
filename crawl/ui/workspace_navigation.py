@@ -1,7 +1,7 @@
 """Section navigation and a contextual inspector for the Credits workspace."""
 from PySide6.QtCore import Qt,QSize
 from PySide6.QtGui import QIcon,QPixmap,QPainter,QPen,QColor
-from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QComboBox,
+from PySide6.QtWidgets import (QWidget,QBoxLayout,QSizePolicy,QVBoxLayout,QHBoxLayout,QLabel,QComboBox,
                                QPushButton,QGroupBox,QAbstractItemView,QToolButton,QStyle,QDialog,QDialogButtonBox)
 from ..model import Header,LogoRow
 
@@ -12,9 +12,17 @@ class WorkspaceNavigation(QWidget):
         self.window=window
         self.editor=window.sheet_editor
         layout=QVBoxLayout(self);layout.setContentsMargins(10,8,10,4)
-        buttons=QHBoxLayout()
-        self.format=QPushButton('Text formatting…')
-        self.logos=QPushButton('Edit logo block…')
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.tools = QBoxLayout(QBoxLayout.LeftToRight)
+        self.tools.setSpacing(5)
+        self.actions_row = buttons = QHBoxLayout()
+        buttons.setSpacing(5)
+        self.tools.addLayout(buttons)
+        self.format=QPushButton('Format…')
+        self.format.setAccessibleName('Text formatting')
+        self.logos=QPushButton('Logo block…')
+        self.logos.setAccessibleName('Edit logo block')
+        self.logos.setToolTip('Edit the selected logo block')
         buttons.addWidget(self.format);buttons.addWidget(self.logos)
         self.text_tools=[]
         bold=QToolButton();bold.setText('B');bold.setCheckable(True)
@@ -33,6 +41,10 @@ class WorkspaceNavigation(QWidget):
         self.line_breaks.setText("Line breaks…")
         self.line_breaks.setToolTip("Choose where the selected credit starts a new line")
         self.line_breaks.clicked.connect(self.editor.edit_line_breaks)
+        buttons.addStretch(1)
+        self.alignment_row = buttons = QHBoxLayout()
+        buttons.setSpacing(5)
+        self.tools.addLayout(buttons)
         buttons.addWidget(self.line_breaks)
         for alignment in ('left','center','right'):
             pixmap=QPixmap(24,24);pixmap.fill(Qt.transparent)
@@ -52,7 +64,12 @@ class WorkspaceNavigation(QWidget):
         self.reset_style.clicked.connect(lambda:self.editor.apply_cell_format({},reset=True))
         buttons.addWidget(self.reset_style);self.text_tools.append(self.reset_style)
         buttons.addStretch(1)
-        layout.addLayout(buttons)
+        for group in (self.actions_row, self.alignment_row):
+            for index in range(group.count() - 1):
+                button = group.itemAt(index).widget()
+                button.setStyleSheet('padding: 4px 7px;')
+                button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        layout.addLayout(self.tools)
         self.sections=QComboBox(self);self.sections.setEditable(True)
         self.sections.setInsertPolicy(QComboBox.NoInsert)
         self.sections.setPlaceholderText('Find a heading or logo block…')
@@ -66,6 +83,23 @@ class WorkspaceNavigation(QWidget):
         self.logos.clicked.connect(lambda:window._show_logo_layout(self.editor.table.currentRow()+1))
         self.editor.table.itemSelectionChanged.connect(self.refresh_selection)
         self.editor.table.currentCellChanged.connect(lambda *_:self.refresh_selection())
+
+        self.refresh_selection()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # Measure Qt's actual font and button padding on each platform.
+        # Reserve the larger contextual action so selection never shifts rows.
+        needed = max(self.format.sizeHint().width(), self.logos.sizeHint().width())
+        needed += sum(button.sizeHint().width() + self.actions_row.spacing()
+                      for button in (self.bold, self.no_wrap))
+        needed += self.alignment_row.sizeHint().width()
+        margins = self.layout().contentsMargins()
+        available = self.width() - margins.left() - margins.right()
+        direction = QBoxLayout.TopToBottom if needed + self.tools.spacing() > available else QBoxLayout.LeftToRight
+        if direction != self.tools.direction():
+            self.tools.setDirection(direction)
+            self.updateGeometry()
 
     def open_section_dialog(self):
         if self.jump_dialog is None:

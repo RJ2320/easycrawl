@@ -637,3 +637,54 @@ def test_arrange_grid_is_view_only(tmp_path, monkeypatch):
     assert not ws.view.show_grid
     win._unsaved=False
     win.close()
+
+
+def test_credits_logo_overlay_does_not_reflow_preview(qt_application_lifetime):
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    from crawl.ui.main_window import MainWindow
+    app = qt_application_lifetime
+    win = MainWindow(Project())
+    win._debounce.stop()
+    win.resize(1500, 900)
+    win.show()
+    app.processEvents()
+    view = win.preview.view
+    overlay = win.preview.logo_overlay
+    dock = win.logo_workspace.inspector
+    assert not overlay.isVisible() and not dock.isVisible()
+    before = (win.preview_stack.geometry(), view.geometry(), win.preview.slider.geometry())
+    view.select_logo('Example')
+    app.processEvents()
+    assert overlay.isVisible() and view.rect().contains(overlay.geometry())
+    start = overlay.pos()
+    handle = overlay.handle
+    point = handle.rect().center()
+    QTest.mousePress(handle, Qt.LeftButton, pos=point)
+    QTest.mouseMove(handle, point + QPoint(-40, 30))
+    QTest.mouseRelease(handle, Qt.LeftButton, pos=point)
+    moved = overlay.pos()
+    assert moved != start
+    win.preview.logo_bar.scale.setValue(124)
+    win.preview.logo_bar.clean.setValue(10)
+    win._debounce.stop()
+    app.processEvents()
+    assert win.project.logo_settings['Example']['scale'] == 1.24
+    assert overlay.pos() == moved
+    assert (win.preview_stack.geometry(), view.geometry(), win.preview.slider.geometry()) == before
+    view.select_logo('')
+    app.processEvents()
+    assert not overlay.isVisible() and view.geometry() == before[1]
+    view.select_logo('Example')
+    assert overlay.pos() == moved
+    win.tabs.setCurrentWidget(win.logo_workspace)
+    app.processEvents()
+    assert not overlay.isVisible() and dock.isVisible()
+    win.logo_workspace.preview_mode.setCurrentIndex(1)
+    app.processEvents()
+    assert dock.isVisible()
+    win.tabs.setCurrentWidget(win.sheet_editor)
+    app.processEvents()
+    assert not overlay.isVisible() and not dock.isVisible()
+    win._unsaved = False
+    win.close()

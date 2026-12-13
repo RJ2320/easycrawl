@@ -7,11 +7,11 @@ import time
 from typing import Callable, Dict, List, Optional, Tuple
 
 from PIL import Image
-from PySide6.QtCore import QPointF, QRect, QRectF, QSize, QSettings, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap, QOpenGLContext, QOffscreenSurface
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
-                               QGroupBox, QHBoxLayout, QLabel, QMenu, QPushButton, QSlider, QSpinBox,
+                               QGroupBox, QHBoxLayout, QLabel, QMenu, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox,
                                QToolButton, QToolTip, QVBoxLayout, QWidget, QWidgetAction, QStyle)
 
 from .. import fonts
@@ -746,13 +746,89 @@ class FrameView(_FrameViewMixin, QWidget):
     pass
 
 
+class FloatingLogoInspector(QFrame):
+    """A child overlay that never participates in the preview layout."""
+
+    def __init__(self, view, bar):
+        super().__init__(view)
+        self.setObjectName("inspector")
+        self.setAttribute(Qt.WA_NoMousePropagation)
+        self._position = None
+        self._grab = None
+        self.handle = QLabel("⠿  Logo adjustments")
+        self.handle.setCursor(Qt.OpenHandCursor)
+        self.handle.setToolTip("Drag to move the logo controls")
+        self.handle.installEventFilter(self)
+        close = QToolButton()
+        close.setText("×")
+        close.setAccessibleName("Close logo adjustments")
+        close.setToolTip("Close and deselect logo")
+        close.setProperty("flat", True)
+        close.clicked.connect(lambda: view.select_logo(""))
+        self.header = header = QHBoxLayout()
+        header.addWidget(self.handle, 1)
+        header.addWidget(close)
+        self.body = QScrollArea()
+        self.body.setFrameShape(QFrame.NoFrame)
+        self.body.setWidget(bar)
+        self.body.setWidgetResizable(True)
+        bar.setObjectName("floatingLogoControls")
+        bar.show()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 4, 8, 8)
+        layout.setSpacing(2)
+        layout.addLayout(header)
+        layout.addWidget(self.body)
+        self.hide()
+        view.installEventFilter(self)
+
+    def present(self, visible):
+        if visible:
+            self._place()
+            self.show()
+            self.raise_()
+        else:
+            self.hide()
+
+    def _place(self):
+        view = self.parentWidget()
+        size = self.body.widget().sizeHint()
+        width = min(view.width(), size.width() + 22)
+        height = min(view.height(), size.height() + self.header.sizeHint().height() + 20)
+        self.resize(width, height)
+        self._move_inside(self._position if self._position is not None else QPoint(view.width() - width - 12, 12))
+
+    def _move_inside(self, pos):
+        view = self.parentWidget()
+        self.move(max(0, min(pos.x(), view.width() - self.width())),
+                  max(0, min(pos.y(), view.height() - self.height())))
+
+    def eventFilter(self, obj, event):
+        if obj is self.parentWidget() and event.type() == QEvent.Resize and not self.isHidden():
+            self._place()
+        if obj is self.handle:
+            if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                self._grab = event.globalPosition().toPoint() - self.pos()
+                self.handle.setCursor(Qt.ClosedHandCursor)
+                return True
+            if event.type() == QEvent.MouseMove and self._grab is not None:
+                self._move_inside(event.globalPosition().toPoint() - self._grab)
+                self._position = self.pos()
+                return True
+            if event.type() == QEvent.MouseButtonRelease:
+                self._grab = None
+                self.handle.setCursor(Qt.OpenHandCursor)
+                return True
+        return super().eventFilter(obj, event)
+
+
 class LogoBar(QFrame):
     """Exact values for the logo selected in the preview. Shown above the viewer."""
 
     changed = Signal(str, dict)   # label, {invert, scale, dx, dy, black, white}
     auto_requested = Signal(str)  # label: pick the black point from the artwork's background
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, compact=False):
         super().__init__(parent)
         self.setObjectName("inspector")
         self.label = ""
@@ -808,32 +884,40 @@ class LogoBar(QFrame):
             row.addWidget(caption)
             row.addWidget(widget)
 
-        place = QHBoxLayout()
-        place.setSpacing(6)
-        place.addWidget(self.name)
-        place.addStretch(1)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(*((6, 4, 6, 4) if compact else (10, 6, 8, 6)))
+        lay.setSpacing(4)
+
+        def row():
+            line = QHBoxLayout()
+            line.setSpacing(6)
+            lay.addLayout(line)
+            return line
+
+        self.name.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        if compact:
+            lay.addWidget(self.name)
+        place = row()
+        if not compact:
+            place.addWidget(self.name, 1)
         for text_, widget in (("X", self.dx), ("Y", self.dy), ("Size", self.scale)):
             captioned(place, text_, widget)
-        tone = QHBoxLayout()
-        tone.setSpacing(6)
+        tone = row()
         captioned(tone, "Clean background", self.clean)
         tone.addWidget(self.auto)
+        if compact:
+            tone = row()
         captioned(tone, "Brighten logo", self.brighten)
         tone.addStretch(1)
         tone.addWidget(self.advanced)
-        colors = QHBoxLayout()
-        colors.setSpacing(6)
+        colors = row()
         captioned(colors, "Logo color", self.mode)
         colors.addWidget(self.color)
+        if compact:
+            colors = row()
         colors.addWidget(self.invert)
         colors.addStretch(1)
         colors.addWidget(self.reset)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 6, 8, 6)
-        lay.setSpacing(4)
-        lay.addLayout(place)
-        lay.addLayout(tone)
-        lay.addLayout(colors)
         for widget in (self.dx, self.dy, self.scale, self.black, self.white):
             widget.valueChanged.connect(self._emit)
         self.invert.toggled.connect(self._emit)
@@ -854,6 +938,7 @@ class LogoBar(QFrame):
         for widget in widgets:
             widget.blockSignals(True)
         self.name.setText(label or "Select a logo to adjust")
+        self.name.setToolTip(label)
         self.black.setValue(int(cfg["black"]))
         self.white.setValue(int(cfg["white"]))
         self.dx.setValue(int(cfg["dx"]))
@@ -1091,7 +1176,8 @@ class PreviewPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.view = create_frame_view()
-        self.logo_bar = LogoBar(self)
+        self.logo_bar = LogoBar(compact=True)
+        self.logo_overlay = FloatingLogoInspector(self.view, self.logo_bar)
 
         self.slider = Timeline()
         self.slider.setRange(0, 0)

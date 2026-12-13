@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.3.26
+
+- Select a single logo in the Credits preview to open a draggable inspector without resizing the viewer. The Logos tab keeps its controls docked.
+- Keep Credits toolbar labels readable on narrow panes, including on Mac.
+- Download and verify future updates inside installed copies of EasyCrawl. Save your work before the app closes for installation. Versions through 0.3.25 still open the browser for this upgrade.
+
 ## 0.3.25
 
 - Adjust logo background, brightness and solid color with live preview. Reset appearance independently of placement.

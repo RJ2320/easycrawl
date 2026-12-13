@@ -11,7 +11,7 @@ EasyCrawl turns a credit list into scrolling end titles for Windows and Apple si
 | Windows x64 | `EasyCrawl-Setup-…-windows.exe` | Run Setup, then open EasyCrawl from the Start menu. Run a newer installer to upgrade in place. |
 | Mac with Apple silicon | `EasyCrawl-…-mac.dmg` | Open the disk image and drag EasyCrawl into Applications. Replace the previous copy when updating. |
 
-Installed apps check for stable releases at startup. **Help → Update EasyCrawl…** opens the available download or the latest release page. Save your project and close EasyCrawl before installing. The source ZIP is for developers.
+Installed apps check for stable releases at startup. Starting with **v0.3.26**, choose **Help → Update EasyCrawl…** to check for a newer release. Confirm the download and EasyCrawl verifies the installer, prompts you to save unsaved work, then closes for installation and restarts. On Mac, keep EasyCrawl.app in a writable Applications folder. **Upgrading from v0.3.25 or earlier?** The update button still opens a browser for this upgrade. Save your project, close the app and install the download as shown above. The source ZIP is for developers.
 
 Python and FFmpeg come with the installers. Install your project fonts separately. Mac builds are not notarized. If macOS blocks the first launch, check **System Settings → Privacy & Security** for the option to open the app.
 
@@ -65,6 +65,8 @@ Check each proposed change against the surrounding credits and crawl preview. Ap
 Google Sheets import requires a link the app can read without signing in. For a restricted sheet, import an authorized Excel copy. Under **File → Google Sheet**, watching checks for changes. Automatic application is a separate choice. **Google Sheet is master for credit text** includes previously skipped differences and capitalization. With automatic application enabled, master mode can replace local text edits. Leave automatic application off to review changes first.
 
 ## Arrange and recolor logos
+
+In **Credits**, click one logo in the preview to open a floating inspector. Drag its title bar to move it without shifting the preview. Click away or start playback to hide it. In **Logos**, the controls stay docked above the viewer.
 
 1. Select the desired cells in Credits and choose **Layout → Logo block…**. Open **Logos**, choose the block and use **Add logo** or **Logo library**. Save reusable artwork in **My logos**. EPS conversion requires [Ghostscript](https://ghostscript.com/releases/gsdnld.html).
 2. Switch between **See in crawl** and **Arrange logos**. Set the default height and balance on Logos. Under **Layout**, use **Custom rows** to vary the number of logos per row. For example, `3, 2` puts five logos in two rows.

@@ -8,8 +8,8 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QUrl, QProcess, QSettings, QStandardPaths, Qt, QTimer, Signal
-from PySide6.QtGui import QDesktopServices, QAction, QColor, QIcon, QKeySequence
+from PySide6.QtCore import QProcess, QSettings, QStandardPaths, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
                                QFormLayout, QFrame, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
                                QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton, QRadioButton,
@@ -689,11 +689,8 @@ class MainWindow(QMainWindow):
         viewer_layout.setContentsMargins(0,0,0,0);viewer_layout.setSpacing(0)
         viewer_layout.addWidget(self.logo_workspace.viewer_toolbar)
         self.logo_workspace.viewer_toolbar.hide()
-        self.logo_inspectors=QStackedWidget()
-        self.logo_inspectors.addWidget(self.preview.logo_bar)
-        self.logo_inspectors.addWidget(self.logo_workspace.inspector)
-        viewer_layout.addWidget(self.logo_inspectors)
-        self.logo_inspectors.show()
+        viewer_layout.addWidget(self.logo_workspace.inspector)
+        self.logo_workspace.inspector.hide()
         viewer_layout.addWidget(self.preview_stack,1)
         split.addWidget(self.viewer_panel)
         tabs.currentChanged.connect(self._workspace_changed)
@@ -750,6 +747,8 @@ class MainWindow(QMainWindow):
         self.sheet_editor.blank_requested.connect(self.new_blank)
         self.sheet_editor.dismissed_changed.connect(self._dismissed_changed)
         self.preview.view.logo_selected.connect(self._logo_selected)
+        self.sheet_editor.table.clicked.connect(lambda _: self.preview.view.select_logo(""))
+        self.preview.play.toggled.connect(self._dismiss_playing_logo)
         self.preview.view.logo_moved.connect(self._logo_moved)
         self.preview.view.selection_changed.connect(self._preview_logo_selection)
         self.preview.view.group_moved.connect(self.logo_workspace.move_selected)
@@ -961,9 +960,8 @@ class MainWindow(QMainWindow):
         self._update_check_worker = worker
         worker.start()
 
-    def _release_update_available(self, version, url):
-        self._installer_url = url
-        self.update_notice_label.setText(f"EasyCrawl {version} is available. Download the update to install it.")
+    def _release_update_available(self, version, _url):
+        self.update_notice_label.setText(f"EasyCrawl {version} is available. Choose Update EasyCrawl to download and install it.")
         self.update_banner.show()
 
     def _exporting(self) -> bool:
@@ -1280,7 +1278,8 @@ class MainWindow(QMainWindow):
 
     def update_app(self):
         if getattr(sys, "frozen", False):
-            QDesktopServices.openUrl(QUrl(getattr(self, "_installer_url", "https://github.com/RJ2320/easycrawl/releases/latest")))
+            from .installer import install
+            install(self)
             return
         updater = Path(__file__).resolve().parents[2] / "Update EasyCrawl.bat"
         if sys.platform != "win32" or getattr(sys, "frozen", False) or not updater.is_file():
@@ -2196,8 +2195,10 @@ class MainWindow(QMainWindow):
         self._sync_history()
         self.logo_workspace.viewer_toolbar.setVisible(active)
         arranged=active and self.logo_workspace.preview_mode.currentData()=='arrange'
-        self.logo_inspectors.setCurrentIndex(1 if arranged else 0)
-        self.logo_inspectors.show()
+        self.logo_workspace.inspector.setVisible(active)
+        self.preview.logo_overlay.present(False)
+        if not active and self.preview.view.selected:
+            self.preview.view.select_logo("")
         self.preview_stack.setCurrentIndex(1 if arranged else 0)
         if active:
             self.preview.play.setChecked(False)
@@ -2205,7 +2206,6 @@ class MainWindow(QMainWindow):
 
     def _logo_context(self,row,label):
         if self.tabs.currentWidget() is not self.logo_workspace:return
-        self.logo_inspectors.show()
         if self.logo_workspace.preview_mode.currentData()!='crawl':return
         self.seek_row(row)
         self.preview.view.select_logo(label)
@@ -2221,12 +2221,27 @@ class MainWindow(QMainWindow):
         self.sheet_editor.commit_undo()
         self.schedule_rebuild()
 
+    def _dismiss_playing_logo(self, playing):
+        if playing and self.tabs.currentWidget() is self.sheet_editor:
+            self.preview.view.select_logo("")
+
     def _preview_logo_selection(self, labels):
+        if self.tabs.currentWidget() is self.sheet_editor:
+            label = next(iter(labels)) if len(labels) == 1 else ""
+            if self.preview.logo_bar.label != label:
+                self._logo_selected(label)
+            return
         if self.tabs.currentWidget() is not self.logo_workspace:
             return
         workspace = self.logo_workspace
         workspace._restoring_build = True
         try:
+            if len(labels) == 1:
+                label = next(iter(labels))
+                for index, section in enumerate(workspace.sections):
+                    if label in section["labels"]:
+                        workspace.block_list.setCurrentRow(index)
+                        break
             workspace._canvas_selection(labels)
         finally:
             workspace._restoring_build = False
@@ -2237,7 +2252,7 @@ class MainWindow(QMainWindow):
         if label:
             self.preview.play.setChecked(False)
         self.preview.logo_bar.load(label, self.project.logo_settings.get(label, {}))
-        self.logo_inspectors.show()
+        self.preview.logo_overlay.present(bool(label) and self.tabs.currentWidget() is self.sheet_editor)
 
     def _logo_scaled(self, label, factor):
         cfg = self.project.logo_settings.get(label, {})
