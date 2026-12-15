@@ -95,12 +95,19 @@ def _placeholders(crawl: Crawl) -> List[Finding]:
 
 def _empties(crawl: Crawl) -> List[Finding]:
     out = []
-    for b in crawl.blocks():
-        if isinstance(b, RolePair):
+    for group in crawl.groups:
+        # Consecutive names in the right column share the last explicit role.
+        has_role = False
+        for b in group.blocks:
+            if not isinstance(b, RolePair) or b.center_names or b.name_cells is not None:
+                has_role = False
+                continue
+            if b.role:
+                has_role = True
             if b.role and not b.names and not b.names_pending:
                 out.append(Finding("empty", "error", b.row, f"{b.role!r} has no names", "name",
                                    f"empty|{_norm(b.role)}"))
-            elif b.names and not b.role and not b.center_names and b.name_cells is None:
+            elif b.names and not has_role:
                 out.append(Finding("empty", "info", b.row, f"names without a role: {', '.join(b.names)}", "role",
                                    "no-role|" + "|".join(_norm(n) for n in b.names)))
     return out
