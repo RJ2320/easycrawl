@@ -86,3 +86,37 @@ def test_assistant_tracker_round_trip(tmp_path):
     finally:
         window._unsaved = False
         window.close()
+
+
+def test_drop_attaches_one_credit_file_without_importing(tmp_path):
+    from PySide6.QtCore import QMimeData, QPoint, Qt, QUrl
+    from PySide6.QtGui import QDragEnterEvent, QDropEvent
+    from PySide6.QtWidgets import QApplication
+    from crawl.project import Project
+    window = MainWindow(Project(rows=[["Editor", "", "Alex"]]))
+    try:
+        window.show_assistant()
+        chat = window.assistant_dialog
+        chat.entry.setText("What changed here?")
+        file = tmp_path / "new credits.TXT"
+        file.write_text("Editor Alex", encoding="utf8")
+        mime = QMimeData()
+        url = QUrl.fromLocalFile(str(file))
+        args = (QPoint(20,80), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
+        for urls in ([url,url], [QUrl("https://example.org/test.pdf")],
+                     [QUrl.fromLocalFile(str(tmp_path / "sample.crawl.json"))]):
+            mime.setUrls(urls)
+            event = QDragEnterEvent(*args)
+            QApplication.sendEvent(chat,event)
+            assert not event.isAccepted()
+        mime.setUrls([url])
+        for event in (QDragEnterEvent(*args), QDropEvent(*args)):
+            QApplication.sendEvent(chat,event)
+            assert event.isAccepted() and event.dropAction()==Qt.CopyAction
+        assert chat.job.wait(5000)
+        QApplication.processEvents()
+        assert chat.path == url.toLocalFile() and chat.source
+        assert chat.entry.text()=="What changed here?"
+        assert window.sheet_editor.rows()==[["Editor", "", "Alex"]]
+    finally:
+        window.close()

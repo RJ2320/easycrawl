@@ -43,6 +43,7 @@ class AssistantDialog(QDialog):
         self.job = None
         self.setWindowTitle("EasyCrawl Assistant · Preview")
         self.resize(540, 630)
+        self.setAcceptDrops(True)
         layout = QVBoxLayout(self)
         header = QHBoxLayout()
         layout.addLayout(header)
@@ -59,12 +60,15 @@ class AssistantDialog(QDialog):
         self.clear = button(header, "New chat", self.reset)
         self.notes = button(header, "Memory…", self.memory_dialog)
         self.chat = QTextBrowser(openLinks=False, openExternalLinks=False)
+        self.chat.setAcceptDrops(False)
+        self.chat.viewport().setAcceptDrops(False)
         self.chat.anchorClicked.connect(lambda url: self.locate(url.path()))
         self.chat.setStyleSheet("QTextBrowser { padding: 8px; }")
         layout.addWidget(self.chat, 1)
         files = QHBoxLayout()
         layout.addLayout(files)
         self.attach = button(files, "Attach file…", self.choose)
+        self.attach.setToolTip("Drop one credit file anywhere in this chat to compare it.")
         self.tracker = button(files, "Change tracker", self.show_tracker)
         self.tracker.setToolTip("See assistant edits applied to this project")
         self.file = QLabel()
@@ -77,6 +81,7 @@ class AssistantDialog(QDialog):
         bar = QHBoxLayout()
         layout.addLayout(bar)
         self.entry = QLineEdit()
+        self.entry.setAcceptDrops(False)
         self.entry.setMaxLength(2000)
         self.entry.setPlaceholderText("Ask about the credits or selected cells…")
         self.entry.returnPressed.connect(self.send)
@@ -110,7 +115,7 @@ class AssistantDialog(QDialog):
         self.file.hide()
         self.action.hide()
         self.say("EasyCrawl  ·  Local chat",
-                 "Ask about a section, select cells to adjust or attach a revision. "
+                 "Ask about a section, select cells to adjust or drop a revision here. "
                  "Click a cell reference to see it in the preview.\n\n"
                  "Try “Who is credited under Music?” or “Take me to Special Thanks.”\n\n"
                  "I use your current layout, timing and review choices automatically. Chat stays in this session.")
@@ -187,6 +192,37 @@ class AssistantDialog(QDialog):
         self.stop()
         super().hideEvent(event)
 
+    def drop_path(self, event):
+        urls = event.mimeData().urls()
+        if self.job or len(urls) != 1 or not urls[0].isLocalFile():
+            return None
+        path = urls[0].toLocalFile()
+        if Path(path).suffix.lower() in ingest.SHEET_SUFFIXES and event.possibleActions() & Qt.CopyAction:
+            return path
+        return None
+
+    def dragEnterEvent(self, event):
+        if not self.drop_path(event):
+            event.ignore()
+            return
+        event.setDropAction(Qt.CopyAction)
+        event.accept()
+        self.state.setText("Drop to attach for comparison")
+
+    def dragLeaveEvent(self, event):
+        self.refresh_model()
+        event.accept()
+
+    def dropEvent(self, event):
+        path = self.drop_path(event)
+        self.refresh_model()
+        if not path:
+            event.ignore()
+            return
+        event.setDropAction(Qt.CopyAction)
+        event.accept()
+        self.load_file(path)
+
     def choose(self):
         folder = Path(self.window.project_path or ".").parent
         for candidate in (folder / "Documents", folder.parent / "Documents"):
@@ -222,7 +258,8 @@ class AssistantDialog(QDialog):
                          "Check Differences for skipped material, including logo references and production notes.")
             else:
                 self.say("File attached", "Differences shows the full text comparison. Review edits opens the importer.")
-            self.entry.setText("Compare this revision with the crawl. What changed?")
+            if not self.entry.text().strip():
+                self.entry.setText("Compare this revision with the crawl. What changed?")
             self.controls()
 
         self.run_job(read, loaded)
