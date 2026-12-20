@@ -31,6 +31,8 @@ def main(argv=None) -> int:
         # Give source runs their own taskbar identity instead of Python's icon/group.
         import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("easycrawl.EasyCrawl")
+    open_assistant = "--assistant" in argv
+    argv = [arg for arg in argv if arg != "--assistant"]
     app = QApplication(argv)
     app.setApplicationName("EasyCrawl")
     app.setOrganizationName("easycrawl")
@@ -49,6 +51,8 @@ def main(argv=None) -> int:
     win.project_path = win_path
     win._title()
     win.show()
+    if open_assistant:
+        QTimer.singleShot(350, win.show_assistant)
     if smoke_test:
         QTimer.singleShot(250, win.close)
     return app.exec()

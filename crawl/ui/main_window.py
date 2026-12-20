@@ -845,6 +845,15 @@ class MainWindow(QMainWindow):
 
     # ---- header ------------------------------------------------------------
 
+    def show_assistant(self):
+        from .assistant_dialog import AssistantDialog
+        if self.assistant_dialog is None:
+            self.assistant_dialog = AssistantDialog(self)
+        self.assistant_dialog.show()
+        self.assistant_dialog.raise_()
+        self.assistant_dialog.activateWindow()
+        self.assistant_dialog.entry.setFocus()
+
     def _header(self) -> QWidget:
         header = QWidget()
         header.setObjectName("header")
@@ -884,6 +893,11 @@ class MainWindow(QMainWindow):
         row.addWidget(self.sheet_refresh_button)
         row.addWidget(self.import_history_button)
         row.addStretch(1)
+        self.assistant_dialog = None
+        assistant_button = QPushButton("Assistant")
+        assistant_button.setToolTip("Local credit chat and document comparison")
+        assistant_button.clicked.connect(self.show_assistant)
+        row.addWidget(assistant_button)
         self.top_page_buttons={}
         for label,page in [('Look',self.look_tabs),('Timing',self.timing_panel),('Export settings',self.output_panel)]:
             button=QPushButton(label)
@@ -1577,6 +1591,8 @@ class MainWindow(QMainWindow):
             self.project.dismissed[:] = [k for k in self.project.dismissed if not k.startswith("import|")]
         self._look_undo.clear()
         self._look_redo.clear()
+        if self.assistant_dialog:
+            self.assistant_dialog.reset()
         self.sheet_editor.load(rows)
         self.crawl = proj.crawl_from_rows(self.project, rows)
         if path and not self.project.output_dir:
@@ -2463,6 +2479,8 @@ class MainWindow(QMainWindow):
         if not self._save_pending_credits():
             event.ignore()
             return
+        if self.assistant_dialog:
+            self.assistant_dialog.shutdown()
         if self._update_check_worker:
             self._update_check_worker.requestInterruption()
             self._update_check_worker.wait()
