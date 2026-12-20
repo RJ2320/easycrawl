@@ -142,3 +142,27 @@ def test_only_direct_memory_requests_are_saved():
     assert not explicit_preference("Do you remember the last change?")
     assert not explicit_preference("Remember when the name changed?")
     assert not explicit_preference("Change D5 to REMEMBER")
+
+
+def test_tracker_uses_post_revision_positions_and_follows_moved_text():
+    from crawl.assistant_tools import Desk, stage, resolve_target
+    from crawl.project import Project
+    rows = [["Editor","","Alex"],["Sound","","Lee"],["Camera","","Sam"]]
+    source = [(1,"Sound Lee"), (2,"Camera Blair")]
+    trial = stage(Desk(Project(rows=rows),(),source,{1:["Sound","Lee"],2:["Camera","Blair"]}),
+                  [{"action":"revision","ids":"all"}])
+    removed, changed = trial.revision_links
+    assert removed is None
+    assert resolve_target(changed,trial.desk.rows) == "D2"
+    assert resolve_target(changed,[rows[0]]+trial.desk.rows) == "D3"
+    assert resolve_target(changed,rows) is None
+
+
+def test_tracker_resolves_legacy_changes_without_guessing_duplicate_names():
+    from crawl.assistant_tools import legacy_target
+    before = [["Editor","","Alex"]]
+    rows = [["Director","","Sam"],["Editor","","Blair"]]
+    assert legacy_target("D1 · Alex → Blair",before,rows) == "D2"
+    assert legacy_target("Change row 1: Editor — Alex  →  Editor — Blair",before,rows) == "D2"
+    assert legacy_target("Add after row 0: Director — Sam",before,rows) == "D1"
+    assert legacy_target("D1 · Alex → Blair",before,rows+[rows[1]]) is None

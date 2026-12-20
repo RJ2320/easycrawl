@@ -38,11 +38,89 @@ def numbered(ranges):
     return [dict(item, start=item["start"]+1, end=item["end"]+1) for item in ranges]
 
 
-def tracked_edits(project):
-    """A record of approved edits. Never infer changes from older snapshots."""
+def tracked_edits(project, rows=None):
+    """Resolve links only for the tracker, not for the model's compact history."""
     for snapshot in reversed(project.snapshots):
-        for edit in snapshot.get("assistant_edits", ()):
-            yield {"time":snapshot["created_at"], "edit":edit}
+        targets = snapshot.get("assistant_targets", [])
+        for i, edit in enumerate(snapshot.get("assistant_edits", ())):
+            entry = {"time":snapshot["created_at"], "edit":edit}
+            if rows is not None:
+                if i < len(targets):
+                    entry["cell"] = resolve_target(targets[i], rows)
+                else:
+                    entry["cell"] = legacy_target(edit, snapshot["state"].get("rows") or [], rows)
+            yield entry
+
+
+def anchor(rows, name):
+    if not name:
+        return None
+    r,c = cell(name, rows)
+    return {"cell": name, "row": list(rows[r])}
+
+
+def resolve_target(target, rows):
+    if not target:
+        return None
+    name, previous = target["cell"], target["row"]
+    col = "BCD".index(name[0])
+    exact = [i for i,row in enumerate(rows) if list(row)==previous]
+    if len(exact)==1:
+        return address(exact[0],col)
+    if exact:
+        return name if int(name[1:])-1 in exact else None
+    # A later revision may have changed the other side of this credit.
+    hits = [i for i,row in enumerate(rows) if previous[col] and row[col]==previous[col]]
+    return address(hits[0],col) if len(hits)==1 else None
+
+
+def changed_column(before, after):
+    return next((i for i in (2,0,1) if after[i] and (not before or after[i]!=before[i])),
+                next((i for i,v in enumerate(after) if v),0))
+
+
+def revision_targets(edits, rows):
+    """Use final positions, including insertions/deletions earlier in this batch."""
+    dest = {}
+    offset = 0
+    for e in changes.row_edits(edits):
+        if e.new:
+            dest[e.start, e.sheet_row] = e.start + offset
+        offset += len(e.new)-len(e.old)
+    targets = []
+    for e in edits:
+        if e.cell_edits:
+            e = e.cell_edits[1]
+        pos = dest.get((e.insert_at if e.kind=="move" else e.start, e.sheet_row))
+        if pos is None or not e.new or not 0 <= pos < len(rows):
+            targets.append(None)
+            continue
+        col = changed_column(e.old[0] if e.old else None,rows[pos])
+        targets.append(anchor(rows,address(pos,col)))
+    return targets
+
+
+def legacy_target(label, before, rows):
+    """Older versions stored descriptions only. Match text before trusting a row."""
+    direct = re.match(r"^([BCD][1-9]\d*)\b",label)
+    if direct:
+        try:
+            target = anchor(before,direct[1])
+        except ValueError:
+            return None
+        if " → " in label:
+            target["row"]["BCD".index(direct[1][0])] = label.split(" → ",1)[1]
+        return resolve_target(target,rows)
+    match = re.match(r"^(?:Change rows? |Add after row )(\d+)",label)
+    if not match:
+        return None
+    old = int(match[1])-1
+    value = label.split("  →  ",1)[-1] if label.startswith("Change") else label.partition(": ")[2]
+    hits = [i for i,row in enumerate(rows) if changes.row_text(row)==value.split(" / ")[0]]
+    if len(hits)!=1:
+        return None
+    previous = before[old] if label.startswith("Change") and 0 <= old < len(before) else None
+    return address(hits[0],changed_column(previous,rows[hits[0]]))
 
 
 def project_context(p):
@@ -331,6 +409,7 @@ class Trial:
     labels: list = field(default_factory=list)
     targets: list = field(default_factory=list)
     marks: list | None = None
+    revision_links: list | None = None
 
     def describe(self, label, target=""):
         self.labels.append(label)
@@ -381,6 +460,7 @@ def stage(desk, actions):
                 result.describe(e.describe(), address(max(0,e.start-int(not e.old)),col))
             incoming, _, _ = changes.apply(p.rows, edits)
             p.rows, result.marks = changes.merge_project_rows(p,p.rows,incoming,edits)
+            result.revision_links = revision_targets(edits,p.rows)
         elif kind in ("replace","format"):
             selected = desk.selected
             if kind == "format" and "cells" in action:

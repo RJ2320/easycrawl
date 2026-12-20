@@ -285,8 +285,7 @@ class AssistantDialog(QDialog):
         dialog.setWindowTitle("Change tracker")
         dialog.resize(650,480)
         layout = QVBoxLayout(dialog)
-        info = QLabel("Applied assistant edits, newest first. Addresses refer to the sheet at the time "
-                      "of the change. Undo or later edits do not erase this history.")
+        info = QLabel("Click a change to select the current cell and center it in the crawl preview.")
         info.setWordWrap(True)
         layout.addWidget(info)
         search = QLineEdit()
@@ -296,13 +295,26 @@ class AssistantDialog(QDialog):
         items.setWordWrap(True)
         items.setSpacing(4)
         layout.addWidget(items)
-        for entry in tools.tracked_edits(self.window.project):
+        for entry in tools.tracked_edits(self.window.project, self.editor.rows()):
             stamp = datetime.fromisoformat(entry["time"]).astimezone().strftime("%b %d, %Y · %I:%M %p")
-            item = QListWidgetItem(stamp + "\n" + entry["edit"])
+            target = entry["cell"]
+            item = QListWidgetItem((target or "No matching cell") + "  ·  " + stamp + "\n" + entry["edit"])
+            item.setData(Qt.UserRole, target)
+            if not target:
+                item.setFlags(item.flags() & ~Qt.ItemIsEnabled)
+                item.setToolTip("Project-wide change, removed credit or no unique match.")
             items.addItem(item)
         if not items.count():
             items.addItem("No assistant edits recorded yet. Suggestions appear here only after you apply them.")
             search.hide()
+        def navigate(item):
+            target = item.data(Qt.UserRole)
+            if target:
+                self.locate(target)
+                dialog.raise_()
+                items.setFocus()
+        items.itemClicked.connect(navigate)
+        items.itemActivated.connect(navigate)
         def filter_items(value):
             for i in range(items.count()):
                 item = items.item(i)
@@ -332,7 +344,9 @@ class AssistantDialog(QDialog):
             previous = len(p.snapshots)
             found = self.window.update_from_sheet(self.path)
             if found and len(p.snapshots) > previous:
-                p.snapshots[-1]["assistant_edits"] = [e.describe() for e in found if e.accepted]
+                accepted = [e for e in found if e.accepted]
+                p.snapshots[-1]["assistant_edits"] = [e.describe() for e in accepted]
+                p.snapshots[-1]["assistant_targets"] = tools.revision_targets(accepted, self.editor.rows())
             return
         desk = self.capture()
         if not any(any(r) for r in desk.rows):
@@ -612,6 +626,8 @@ class AssistantDialog(QDialog):
         self.editor._changed(history_scope="Credits")
         win._history_restored()
         snapshot["assistant_edits"] = list(plan.labels)
+        snapshot["assistant_targets"] = (plan.revision_links if plan.revision_links is not None else
+                                         [tools.anchor(p.rows,t) for t in plan.targets])
         self.action.hide()
         message = "Applied with a snapshot. Checking the rebuilt project…"
         self.say("EasyCrawl",message)

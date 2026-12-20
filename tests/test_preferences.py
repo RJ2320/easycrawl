@@ -79,10 +79,16 @@ def test_assistant_tracker_round_trip(tmp_path):
             dialog.findChild(QLineEdit).setText("Rowan")
             items = dialog.findChild(QListWidget)
             counts.append(sum(not items.item(i).isHidden() for i in range(items.count())))
+            from PySide6.QtCore import Qt
+            from PySide6.QtTest import QTest
+            QTest.mouseClick(items.viewport(), Qt.LeftButton, Qt.NoModifier,
+                             items.visualItemRect(items.item(0)).center())
             dialog.reject()
         QTimer.singleShot(20, inspect)
         chat.show_tracker()
         assert counts == [1]
+        assert chat.editor.table.currentRow() == 0
+        assert chat.editor.table.currentColumn() == 2
     finally:
         window._unsaved = False
         window.close()
