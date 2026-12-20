@@ -114,11 +114,6 @@ class AssistantDialog(QDialog):
         self.file.clear()
         self.file.hide()
         self.action.hide()
-        self.say("EasyCrawl  ·  Local chat",
-                 "Ask about a section, select cells to adjust or drop a revision here. "
-                 "Click a cell reference to see it in the preview.\n\n"
-                 "Try “Who is credited under Music?” or “Take me to Special Thanks.”\n\n"
-                 "I use your current layout, timing and review choices automatically. Chat stays in this session.")
         self.controls()
 
     def controls(self):

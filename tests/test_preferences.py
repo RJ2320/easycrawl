@@ -59,6 +59,10 @@ def test_assistant_tracker_round_trip(tmp_path):
     try:
         window.show_assistant()
         chat = window.assistant_dialog
+        assert not chat.chat.toPlainText()
+        chat.say("Assistant", "Sample reply")
+        chat.clear.click()
+        assert not chat.chat.toPlainText()
         assert chat.file.isHidden()
         assert chat.tracker.text() == "Change tracker"
         assert not any(b.text() in ("Review revision…","Differences") for b in chat.findChildren(QPushButton))
