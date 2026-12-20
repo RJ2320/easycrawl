@@ -2148,6 +2148,8 @@ class MainWindow(QMainWindow):
         self.preview.view.set_busy(False)
         self._seek_finding()
         self._sync_ready()
+        if self.assistant_dialog:
+            self.assistant_dialog.on_rebuilt(build)
         self._set_chips([s.timecode, f"{s.speed} px/frame", f"spacing ×{s.flex:.2f}"])
         sticky, self._sticky_message = self._sticky_message, ""
         if sticky:self.statusBar().showMessage(sticky,6000)
@@ -2187,6 +2189,9 @@ class MainWindow(QMainWindow):
 
     def _build_failed(self, msg: str):
         first = msg.splitlines()[0]
+        if self.assistant_dialog and self.assistant_dialog.verify_pending:
+            self.assistant_dialog.verify_pending = None
+            self.assistant_dialog.say("Recheck failed", first)
         self.preview.view.set_busy(False)
         self.timing_panel.show_result(None, first)
         self.sheet_editor.clear_errors("Can't check — see status")

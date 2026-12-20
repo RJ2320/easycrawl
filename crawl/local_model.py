@@ -118,13 +118,16 @@ class Session:
             time.sleep(.2)
         raise TimeoutError("The local engine took too long to start.")
 
-    def ask(self, messages, cancelled=lambda: False):
+    def ask(self, messages, cancelled=lambda: False, *, structured=False):
         if cancelled():
             raise InterruptedError()
         self.start(cancelled)
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=150)
         try:
-            data = json.dumps(dict(messages=messages, temperature=.15, max_tokens=1000))
+            request = dict(messages=messages, temperature=.1, max_tokens=1400)
+            if structured:
+                request["response_format"] = {"type": "json_object"}
+            data = json.dumps(request)
             conn.request("POST", "/v1/chat/completions", data,
                          {"Authorization": "Bearer " + self.key, "Content-Type": "application/json"})
             response = conn.getresponse()

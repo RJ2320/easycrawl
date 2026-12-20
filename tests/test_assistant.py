@@ -46,3 +46,73 @@ def test_redline_reading_uses_insertions_and_ignores_deletions(tmp_path):
     columns = {}
     assert assistant.source_lines(path, columns) == [(1, "Editor New")]
     assert columns == {1: ["Editor", "New"]}
+
+
+def test_agent_investigates_in_sequence_and_remembers_selection():
+    from crawl.assistant_tools import Desk
+    from crawl.project import Project
+    from json import dumps
+
+    class Model:
+        def __init__(self):
+            self.responses = iter([{"tool":"search","query":"Avery"},
+                                   {"tool":"source","query":"Alex"},
+                                   {"answer":"Review both.","actions":[
+                                       {"action":"replace","cell":"D1","value":"Alex"},
+                                       {"action":"format","options":{"bold":True}}]}])
+
+        def ask(self, messages, cancelled, structured):
+            assert structured and "keep logos" in messages[1]["content"]
+            if len(messages) == 6:
+                assert "D1 Avery" in messages[3]["content"] and "Alex" in messages[5]["content"]
+            return dumps(next(self.responses))
+
+    from crawl.assistant_tools import stage
+    p = Project(rows=[["Editor","","Avery"]])
+    d = Desk(p,[(0,2)],[(1,"Editor Alex")])
+    reply = d.converse(Model(),"please do both",[],"keep logos",lambda s:None,lambda:False)
+    assert reply.calls == ["search","source"]
+    plan = stage(d, reply.actions)
+    assert plan.desk.p.rows[0][2] == "Alex" and plan.desk.p.cell_formats[0]["bold"]
+    assert p.rows[0][2]=="Avery" and not p.cell_formats
+
+
+def test_revisions_apply_only_reviewed_ids_and_preserve_original():
+    from crawl.assistant_tools import Desk, stage
+    from crawl.project import Project
+    p = Project(rows=[["Editor","","Avery"],["Camera","","Jay"],["Sound","","Lee"]])
+    d = Desk(p,(),[(1,"Editor Alex"),(2,"Camera Jay"),(3,"Sound Sam")],
+             {1:["Editor","Alex"],2:["Camera","Jay"],3:["Sound","Sam"]})
+    trial = stage(d,[{"action":"revision","ids":[2]}])
+    assert trial.desk.rows[0][2]=="Avery" and trial.desk.rows[2][2]=="Sam"
+    assert len(trial.desk.revisions)==1 and len(d.revisions)==2
+    assert p.rows[2][2]=="Lee"
+
+
+def test_assistant_validates_before_mutating_any_live_project_state():
+    from crawl.assistant_tools import Desk, stage
+    from crawl.project import Project
+    import pytest
+    p = Project(rows=[["Editor","","Avery"]])
+    for action in ({"action":"run"}, {"action":"format","cells":["D99"],"options":{"bold":True}},
+                   {"action":"spacing","options":{"header_gap_after":-1}},
+                   {"action":"style","style":"name","options":{"font":"bad"}},
+                   {"action":"logo","label":"absent","options":{"scale":1}},
+                   {"action":"revision","ids":"all"}):
+        with pytest.raises(ValueError):
+            stage(Desk(p),[{"action":"replace","cell":"D1","value":"Alex"},action])
+        assert p.rows[0][2]=="Avery"
+
+
+def test_inspect_snapshot_and_honor_cancellation():
+    import pytest
+    from crawl.assistant_tools import Desk
+    from crawl.project import Project
+    p = Project(rows=[["Editor","","Avery"]])
+    p.create_snapshot("First cut")
+    p.rows[0][2] = "Alex"
+    d = Desk(p)
+    assert "First cut" in str(d.read("history",{}))
+    assert "Avery" in d.read("snapshot",{"index":1})["text"]
+    with pytest.raises(InterruptedError):
+        d.converse(None,"question",[],"",lambda s:None,lambda:True)
