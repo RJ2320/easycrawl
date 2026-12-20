@@ -72,7 +72,6 @@ class AssistantDialog(QDialog):
         self.file.setWordWrap(True)
         layout.addWidget(self.file)
         self.action = button(layout, "Review proposed changes…", self.execute)
-        self.pin = button(layout, "Review memory…", self.review_memory)
         bar = QHBoxLayout()
         layout.addLayout(bar)
         self.entry = QLineEdit()
@@ -99,8 +98,6 @@ class AssistantDialog(QDialog):
     def reset(self):
         self.stop()
         self.verify_pending = None
-        self.memory_draft = ""
-        self.pin.hide()
         self.history = []
         self.path = ""
         self.source = []
@@ -113,12 +110,12 @@ class AssistantDialog(QDialog):
                  "Ask about a section, select cells to adjust or attach a revision. "
                  "Click a cell reference to see it in the preview.\n\n"
                  "Try “Who is credited under Music?” or “Take me to Special Thanks.”\n\n"
-                 "Chat stays in this session. Memory saves only preferences you approve on this computer.")
+                 "I use your current layout, timing and review choices automatically. Chat stays in this session.")
         self.controls()
 
     def controls(self):
         busy = self.job is not None
-        for widget in (self.clear, self.manage, self.attach, self.entry, self.submit, self.action, self.pin, self.notes):
+        for widget in (self.clear, self.manage, self.attach, self.entry, self.submit, self.action, self.notes):
             widget.setEnabled(not busy)
         for widget in (self.review, self.diff):
             widget.setEnabled(not busy and bool(self.path))
@@ -294,24 +291,25 @@ class AssistantDialog(QDialog):
         key = self.memory_key()
         return str(QSettings("easycrawl", "Crawl").value(key,"")) if key else ""
 
-    def review_memory(self):
-        self.memory_dialog(draft=self.memory_draft)
-
-    def memory_dialog(self, checked=False, draft=""):
+    def memory_dialog(self):
         key = self.memory_key()
-        if not key:
-            self.say("Memory", "Save this project first to keep preferences for it.")
-            return
         dialog = QDialog(self)
-        dialog.resize(450,300)
+        dialog.resize(510,485)
         dialog.setWindowTitle("Project memory")
         layout = QVBoxLayout(dialog)
-        info = QLabel("Saved locally for this project path. Use this for decisions like preserving "
-                      "logo positions. Clear the text and save to forget. Limit 1,400 characters.")
+        layout.addWidget(QLabel("From the current project · updates automatically"))
+        facts = QPlainTextEdit()
+        facts.setReadOnly(True)
+        facts.setPlainText(tools.project_context(self.window.project))
+        layout.addWidget(facts,2)
+        info = QLabel("Optional preferences · saved locally for this project. Clear and save to forget."
+                      if key else "Save the project first to keep additional preferences.")
         info.setWordWrap(True)
         layout.addWidget(info)
         field = QPlainTextEdit()
-        field.setPlainText((self.memory()+"\n"+draft).strip())
+        field.setEnabled(bool(key))
+        field.setPlaceholderText("You can also say “Remember that…” in chat.")
+        field.setPlainText(self.memory())
         layout.addWidget(field)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.accepted.connect(dialog.accept)
@@ -320,14 +318,13 @@ class AssistantDialog(QDialog):
             len(field.toPlainText()) <= 1400))
         buttons.button(QDialogButtonBox.Save).setEnabled(len(field.toPlainText()) <= 1400)
         layout.addWidget(buttons)
-        if dialog.exec() and key == self.memory_key():
+        if dialog.exec() and key and key == self.memory_key():
             settings = QSettings("easycrawl", "Crawl")
             note = field.toPlainText().strip()
             if note:
                 settings.setValue(key,note)
             else:
                 settings.remove(key)
-            self.pin.hide()
             self.say("Project memory", "Preferences saved locally." if note else "Preferences removed.")
 
     def send(self):
@@ -339,10 +336,25 @@ class AssistantDialog(QDialog):
         question = self.entry.text().strip()
         if not question:
             return
-        self.pin.hide()
         self.action.hide()
         self.entry.clear()
         self.say("You", question)
+        preference = tools.explicit_preference(question)
+        if preference:
+            key = self.memory_key()
+            prior = self.memory().splitlines()
+            if preference.casefold() not in {line.casefold() for line in prior}:
+                prior.append(preference)
+            note = "\n".join(prior)
+            if not key:
+                self.history.append(("user", question))
+                self.say("Memory","I’ll use that in this chat. Save the project to enable persistent preferences.")
+            elif len(note) > 1400:
+                self.say("Memory","No space left. Edit Memory to shorten the saved preferences.")
+            else:
+                QSettings("easycrawl", "Crawl").setValue(key,note)
+                self.say("Memory","Saved for this project. You can edit or clear it in Memory.")
+            return
         desk = self.capture()
         history, memory = list(self.history), self.memory()
 
@@ -360,11 +372,6 @@ class AssistantDialog(QDialog):
             self.history = self.history[-20:]
             if reply.jump:
                 self.locate(reply.jump)
-            if reply.remember:
-                self.memory_draft = reply.remember
-                self.pin.show()
-            if reply.remember:
-                self.say("Memory", "Review and save this preference to keep it for later.")
             if reply.actions:
                 self.pending = desk, reply.actions
                 self.action.setText("Review proposed changes…")

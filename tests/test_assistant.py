@@ -116,3 +116,29 @@ def test_inspect_snapshot_and_honor_cancellation():
     assert "Avery" in d.read("snapshot",{"index":1})["text"]
     with pytest.raises(InterruptedError):
         d.converse(None,"question",[],"",lambda s:None,lambda:True)
+
+
+def test_project_defaults_follow_current_edits_and_stay_project_specific():
+    from crawl.assistant_tools import project_context
+    from crawl.project import Project
+    p = Project(rows=[["", "THANKS", ""], ["A", "", "B"]])
+    p.overrides = [dict(start=0, end=1, kind="thanks", columns=2, flow="sheet")]
+    p.logos = {"Sample": "private-file.png"}
+    p.arrangements = [dict(logo_row_counts=[3, 2])]
+    p.dismissed = ["private-dismissal-key"]
+    initial = project_context(p)
+    assert "sheet order" in initial and "3/2" in initial and "dismissed" in initial
+    assert "private" not in initial
+    p.look.header.size += 5
+    assert project_context(p) != initial
+    p.look.header.size -= 5
+    assert project_context(p) == initial
+    assert "sheet order" not in project_context(Project())
+
+
+def test_only_direct_memory_requests_are_saved():
+    from crawl.assistant_tools import explicit_preference
+    assert explicit_preference("Remember that I prefer centered names") == "I prefer centered names"
+    assert not explicit_preference("Do you remember the last change?")
+    assert not explicit_preference("Remember when the name changed?")
+    assert not explicit_preference("Change D5 to REMEMBER")

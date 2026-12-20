@@ -38,12 +38,55 @@ def numbered(ranges):
     return [dict(item, start=item["start"]+1, end=item["end"]+1) for item in ranges]
 
 
+def project_context(p):
+    """Rebuild from the open project, so Undo, manual edits and restores win."""
+    look = p.look
+    facts = []
+    if p.timing.mode == "runtime":
+        facts.append(f"Runtime target: {p.timing.runtime_frames} frames at {p.timing.fps:g} fps.")
+    else:
+        facts.append(f"Manual scroll: {p.timing.speed:g} pixels/frame at {p.timing.fps:g} fps.")
+    for key in ("header","role","name"):
+        style = look.styles()[key]
+        case = "all caps" if style.uppercase else "small caps" if style.small_caps else "source case"
+        facts.append(f"{key.title()}: {style.font}, {style.size}px, {case}.")
+    facts.append(f"Heading gap: {look.header_gap_after}px. "
+                 f"Blank lines after headings {'ignored' if look.ignore_blank_after_header else 'included'}.")
+    if p.logos or p.logo_settings:
+        grids = [a.get("logo_row_counts") for a in p.arrangements if a.get("logo_row_counts")]
+        facts.append(f"Artwork: {len(p.logos)} assignments, {len(p.logo_settings)} custom settings. "
+                     + ("Logos per row: " + ", ".join("/".join(map(str,g)) for g in grids[:5]) + ". " if grids else "")
+                     + "Preserve layout and sizing during text revisions.")
+    thanks = [a for a in p.overrides if a.get("kind")=="thanks"]
+    for a in thanks[:6]:
+        order = "sheet order" if a.get("flow")=="sheet" else a.get("flow","default order")
+        facts.append(f"Special Thanks rows {a['start']+1}–{a['end']+1}: "
+                     f"{a.get('columns',p.list_columns)} columns, {order}, "
+                     f"left {a.get('left_alignment','default')}, right {a.get('right_alignment','default')}.")
+    if p.cell_formats or p.spacer_rows or p.overrides:
+        facts.append(f"Preserve {len(p.cell_formats)} custom format ranges, {len(p.spacer_rows)} "
+                     f"spacer ranges and {len(p.overrides)} layout overrides.")
+    if p.dismissed:
+        count = len(p.dismissed)
+        facts.append(f"{count} review {'item' if count==1 else 'items'} dismissed. Respect existing dismissals in routine reviews.")
+    if p.import_history:
+        entry = p.import_history[-1]
+        facts.append(f"Last import: {entry.get('applied',0)} accepted, {entry.get('skipped',0)} skipped.")
+    return "\n".join(facts)
+
+
+def explicit_preference(question):
+    """Only a direct user instruction can persist text, never a model or file."""
+    match = re.fullmatch(r"(?:please\s+)?remember(?:\s+that|\s+for this project)?[,:]?\s+(.+)",
+                         question.strip(), re.I)
+    return match[1].strip() if match and not question.rstrip().endswith("?") else ""
+
+
 @dataclass
 class Reply:
     text: str
     actions: list = field(default_factory=list)
     jump: str = ""
-    remember: str = ""
     calls: list = field(default_factory=list)
 
 
@@ -64,8 +107,7 @@ Reply as a single JSON object. To inspect the project first, send ONLY a tool re
 {"tool":"snapshot","index":1} compare a numbered snapshot against current
 {"tool":"verify"} check layout, warnings, timing, missing artwork, source differences.
 You may use successive tools. Once you have enough evidence return {"answer":"..."}.
-For navigation set jump to the exact B/C/D address. For an explicit request to remember
-a preference set remember to the user’s exact words. For requested edits add "actions":[...]
+For navigation set jump to the exact B/C/D address. For requested edits add "actions":[...]
 using ONLY these action shapes, combining as needed:
 replace: keys action, cell (B/C/D address), value (exact new text)
 format: keys action, cells (address array), options (object of requested properties)
@@ -79,7 +121,11 @@ timing: keys action, frames (absolute total runtime in frames)
 Word changes. Use revision alone for Word updates. Do not transcribe revisions by hand.
 For other attachments use Review revision. If agreeing to a prior Word revision,
 set actions to [{"action":"revision","ids":"all"}]. Never state a change is already applied. Never reuse an old jump or action unless requested.
-When asked to remember a decision, use the remember field and say it needs confirmation.
+Use project_defaults automatically, without reciting them unless relevant. For logo layout questions give the logos per row from project_defaults. Preserve artwork,
+formatting, timing and intentional spacing for content revisions unless explicitly asked otherwise.
+Use the latest user request over saved preferences, and saved preferences over defaults. Current
+settings describe this project, not universal rules. Prefer live state over older conversation.
+Do not infer permanent preferences from one-off edits. Do not claim to have saved preferences.
 For multiple adjustments include every requested edit in the actions array. Each edit MUST have an action key.
 Read current settings before computing relative changes. Do not copy example values. If only asked to compare or explain, do not
 propose edits. Keep answers short. Mention uncertain results. Never claim an edit happened."""
@@ -184,7 +230,7 @@ class Desk:
         selected = [f"{address(r,c)} {self.rows[r][c]}" for r,c in self.selected[:30]]
         context = {"sheet_rows":len(self.rows), "headings":short(", ".join(headings),1200),
                    "selected":short(", ".join(selected),900), "attached_lines":len(self.source),
-                   "project_preferences":memory[:1400]}
+                   "project_defaults":project_context(self.p), "project_preferences":memory[:1400]}
         look = self.p.look
         context["current_sizes_px"] = {key:s.size for key,s in look.styles().items()}
         context["spacing_px"] = {key:getattr(look,key) for key in
@@ -241,15 +287,12 @@ class Desk:
                     actions = [actions]
                 if not isinstance(actions,list) or len(actions)>60 or not all(isinstance(a,dict) for a in actions):
                     raise ValueError("Invalid proposed edits. Try a smaller request.")
-                if not any(response.get(k) for k in ("answer","jump","remember")) and not actions:
+                if not any(response.get(k) for k in ("answer","jump")) and not actions:
                     messages.append({"role":"user","content":"Return an answer or one listed action."})
                     continue
                 fallback = "Review the proposal below." if actions else "Use the link to go to that credit."
-                if response.get("remember"):
-                    response["remember"] = question
-                    response["answer"] = "Save this preference in project memory?"
                 return Reply(str(response.get("answer") or fallback), actions,
-                             str(response.get("jump") or ""), str(response.get("remember") or "")[:800], calls)
+                             str(response.get("jump") or ""), calls)
             status(f"Inspecting {name}…")
             key = json.dumps(response, sort_keys=True)
             if key in seen:
