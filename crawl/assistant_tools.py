@@ -38,6 +38,13 @@ def numbered(ranges):
     return [dict(item, start=item["start"]+1, end=item["end"]+1) for item in ranges]
 
 
+def tracked_edits(project):
+    """A record of approved edits. Never infer changes from older snapshots."""
+    for snapshot in reversed(project.snapshots):
+        for edit in snapshot.get("assistant_edits", ()):
+            yield {"time":snapshot["created_at"], "edit":edit}
+
+
 def project_context(p):
     """Rebuild from the open project, so Undo, manual edits and restores win."""
     look = p.look
@@ -103,7 +110,7 @@ Reply as a single JSON object. To inspect the project first, send ONLY a tool re
 {"tool":"compare"} exact text differences and proposed Word revisions
 {"tool":"look"} fonts, spacing, layout and timing
 {"tool":"logos"} logo ordering, settings and rendered sizes
-{"tool":"history"} prior imports and snapshots
+{"tool":"history"} applied assistant changes, prior imports and snapshots
 {"tool":"snapshot","index":1} compare a numbered snapshot against current
 {"tool":"verify"} check layout, warnings, timing, missing artwork, source differences.
 You may use successive tools. Once you have enough evidence return {"answer":"..."}.
@@ -119,7 +126,7 @@ logo: keys action, label, options (scale multiplier or dx,dy in pixels)
 timing: keys action, frames (absolute total runtime in frames)
 {"action":"revision","ids":[1,2]} IDs from compare, or "ids":"all" for all proposed
 Word changes. Use revision alone for Word updates. Do not transcribe revisions by hand.
-For other attachments use Review revision. If agreeing to a prior Word revision,
+For other attachments use Review edits. If agreeing to a prior Word revision,
 set actions to [{"action":"revision","ids":"all"}]. Never state a change is already applied. Never reuse an old jump or action unless requested.
 Use project_defaults automatically, without reciting them unless relevant. For logo layout questions give the logos per row from project_defaults. Preserve artwork,
 formatting, timing and intentional spacing for content revisions unless explicitly asked otherwise.
@@ -209,7 +216,7 @@ class Desk:
                                                    if (r["source_scale_percent"] or 0)>150],
                         grids=numbered([a for a in p.arrangements if a.get("logo_grid")]), logos=result)
         if name == "history":
-            return dict(snapshots=[(i,s["name"],s["created_at"]) for i,s in enumerate(p.snapshots,1)],
+            return dict(assistant_edits=list(tracked_edits(p))[:20], snapshots=[(i,s["name"],s["created_at"]) for i,s in enumerate(p.snapshots,1)],
                         imports=[{k:v for k,v in r.items() if isinstance(v,(str,int))}
                                  for r in p.import_history[-8:]])
         if name == "snapshot":

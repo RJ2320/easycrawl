@@ -4,6 +4,7 @@ import hashlib
 import html
 import re
 from pathlib import Path
+from datetime import datetime
 
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QSettings
 from PySide6.QtGui import QTextCursor, QPixmap, QImage
@@ -56,7 +57,6 @@ class AssistantDialog(QDialog):
             return b
 
         self.clear = button(header, "New chat", self.reset)
-        self.manage = button(header, "Model…", self.model)
         self.notes = button(header, "Memory…", self.memory_dialog)
         self.chat = QTextBrowser(openLinks=False, openExternalLinks=False)
         self.chat.anchorClicked.connect(lambda url: self.locate(url.path()))
@@ -65,10 +65,12 @@ class AssistantDialog(QDialog):
         files = QHBoxLayout()
         layout.addLayout(files)
         self.attach = button(files, "Attach file…", self.choose)
-        self.diff = button(files, "Differences", self.show_diff)
-        self.review = button(files, "Review revision…", self.revise)
+        self.tracker = button(files, "Change tracker", self.show_tracker)
+        self.tracker.setToolTip("See assistant edits applied to this project")
         self.file = QLabel()
-        self.file.setTextFormat(Qt.PlainText)
+        self.file.setTextFormat(Qt.RichText)
+        self.file.setOpenExternalLinks(False)
+        self.file.linkActivated.connect(self.file_link)
         self.file.setWordWrap(True)
         layout.addWidget(self.file)
         self.action = button(layout, "Review proposed changes…", self.execute)
@@ -105,6 +107,7 @@ class AssistantDialog(QDialog):
         self.pending = None
         self.chat.clear()
         self.file.clear()
+        self.file.hide()
         self.action.hide()
         self.say("EasyCrawl  ·  Local chat",
                  "Ask about a section, select cells to adjust or attach a revision. "
@@ -115,34 +118,29 @@ class AssistantDialog(QDialog):
 
     def controls(self):
         busy = self.job is not None
-        for widget in (self.clear, self.manage, self.attach, self.entry, self.submit, self.action, self.notes):
+        for widget in (self.clear, self.attach, self.entry, self.submit, self.action, self.notes):
             widget.setEnabled(not busy)
-        for widget in (self.review, self.diff):
-            widget.setEnabled(not busy and bool(self.path))
+        self.file.setEnabled(not busy)
         self.cancel.setVisible(busy)
         if not busy:
-            self.state.setText("Local  ·  Qwen3 8B" if local_model.ready() else "Optional model  ·  5.1 GB")
-            self.submit.setText("Send" if local_model.ready() else "Install…")
+            self.refresh_model()
+
+    def refresh_model(self):
+        if self.job:
+            return
+        ready = local_model.ready()
+        self.state.setText("Local  ·  Qwen3 8B" if ready else "Local chat unavailable")
+        self.submit.setEnabled(ready)
+        self.entry.setEnabled(ready)
+        self.entry.setPlaceholderText("Ask about the credits or selected cells…" if ready else
+                                      "Enable local chat in Edit → Preferences…" if local_model.SUPPORTED else
+                                      "Local chat requires Windows x64")
+        if ready and self.isVisible():
             self.entry.setFocus()
 
-    def model(self):
-        if local_model.ready():
-            if QMessageBox.question(self, "Local assistant",
-                    "Remove the 5.03 GB Qwen3 model from this computer? Your projects will be kept.",
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
-                self.session.stop()
-                try:
-                    local_model.MODEL.unlink()
-                except OSError as exc:
-                    QMessageBox.warning(self, "Could not remove model", str(exc))
-                self.controls()
-        elif not local_model.SUPPORTED:
-            QMessageBox.information(self, "Local chat", "This preview supports Windows x64. File comparison still works.")
-        elif QMessageBox.question(self, "Optional local model",
-                "Download Qwen3 8B from Hugging Face and llama.cpp from GitHub (about 5.1 GB)? "
-                "These are stored separately from EasyCrawl. Credits stay on this computer.",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
-            self.run_job(local_model.install, lambda _: self.say("Local model", "Ready to chat."))
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh_model()
 
     def run_job(self, task, callback):
         self.idle.stop()
@@ -213,17 +211,73 @@ class AssistantDialog(QDialog):
             self.path, self.source, self.columns = path, source, columns
             self.history.append(("user", "New attachment. Disregard previous comparison results."))
             self.action.hide()
-            self.file.setText(Path(path).name + "  ·  " + str(len(source)) + " nonblank lines")
+            self.file.setText(html.escape(Path(path).name) +
+                              ' &nbsp; <a style="color:#68beff" href="diff">Differences</a>'
+                              ' &nbsp; <a style="color:#68beff" href="review">Review edits</a>'
+                              ' &nbsp; <a style="color:#68beff" href="detach">Remove</a>')
+            self.file.show()
             if columns:
                 edits = assistant.word_changes(self.editor.rows(), source, columns)
-                self.say("Word comparison", f"{len(edits)} proposed edits. Review revision shows exact names and rows. "
+                self.say("Word comparison", f"{len(edits)} proposed edits. Review edits shows exact names and rows. "
                          "Check Differences for skipped material, including logo references and production notes.")
             else:
-                self.say("File attached", "Differences shows the full text comparison. Review revision opens the importer.")
+                self.say("File attached", "Differences shows the full text comparison. Review edits opens the importer.")
             self.entry.setText("Compare this revision with the crawl. What changed?")
             self.controls()
 
         self.run_job(read, loaded)
+
+    def file_link(self, link):
+        if self.job or not self.path:
+            return
+        if link == "diff":
+            self.show_diff()
+        elif link == "review":
+            self.revise()
+        elif link == "detach":
+            self.file.hide()
+            self.path, self.source, self.columns = "", [], {}
+            self.pending = None
+            self.action.hide()
+            if self.entry.text() == "Compare this revision with the crawl. What changed?":
+                self.entry.clear()
+            self.history.append(("user", "Attachment removed. Ignore earlier file comparisons."))
+
+    def show_tracker(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Change tracker")
+        dialog.resize(650,480)
+        layout = QVBoxLayout(dialog)
+        info = QLabel("Applied assistant edits, newest first. Addresses refer to the sheet at the time "
+                      "of the change. Undo or later edits do not erase this history.")
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        search = QLineEdit()
+        search.setPlaceholderText("Filter by name, row or setting…")
+        layout.addWidget(search)
+        items = QListWidget()
+        items.setWordWrap(True)
+        items.setSpacing(4)
+        layout.addWidget(items)
+        for entry in tools.tracked_edits(self.window.project):
+            stamp = datetime.fromisoformat(entry["time"]).astimezone().strftime("%b %d, %Y · %I:%M %p")
+            item = QListWidgetItem(stamp + "\n" + entry["edit"])
+            items.addItem(item)
+        if not items.count():
+            items.addItem("No assistant edits recorded yet. Suggestions appear here only after you apply them.")
+            search.hide()
+        def filter_items(value):
+            for i in range(items.count()):
+                item = items.item(i)
+                item.setHidden(value.casefold() not in item.text().casefold())
+        search.textChanged.connect(filter_items)
+        note = QLabel("Saved with the project’s version snapshots. Deleting a snapshot removes its entries.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
 
     def show_diff(self):
         dialog = QDialog(self)
@@ -237,7 +291,11 @@ class AssistantDialog(QDialog):
 
     def revise(self):
         if Path(self.path).suffix.lower() != ".docx":
-            self.window.update_from_sheet(self.path)
+            p = self.window.project
+            previous = len(p.snapshots)
+            found = self.window.update_from_sheet(self.path)
+            if found and len(p.snapshots) > previous:
+                p.snapshots[-1]["assistant_edits"] = [e.describe() for e in found if e.accepted]
             return
         desk = self.capture()
         if not any(any(r) for r in desk.rows):
@@ -331,7 +389,7 @@ class AssistantDialog(QDialog):
         if self.job:
             return
         if not local_model.ready():
-            self.model()
+            self.refresh_model()
             return
         question = self.entry.text().strip()
         if not question:
@@ -376,10 +434,7 @@ class AssistantDialog(QDialog):
                 self.pending = desk, reply.actions
                 self.action.setText("Review proposed changes…")
                 self.action.show()
-            elif desk.columns and desk.revisions:
-                self.pending = desk, [{"action":"revision","ids":"all"}]
-                self.action.setText(f"Review {len(desk.revisions)} proposed edits…")
-                self.action.show()
+
 
         self.run_job(lambda status, cancelled: desk.converse(
             self.session, question, history, memory, status, cancelled), answered)
@@ -496,7 +551,10 @@ class AssistantDialog(QDialog):
         win = self.window
         p = win.project
         proposed = plan.desk.p
-        p.create_snapshot("Before assistant changes",rows=desk.rows)
+        if proposed.to_dict() == desk.p.to_dict():
+            self.say("Change tracker", "Those settings already match. No changes were made.")
+            return
+        snapshot = p.create_snapshot("Before assistant changes",rows=desk.rows)
         win.tabs.setCurrentWidget(self.editor)
         self.verify_pending = desk, plan.desk
         for key in ("rows","overrides","arrangements","spacer_rows","cell_formats","base_rows",
@@ -516,6 +574,7 @@ class AssistantDialog(QDialog):
         self.editor._sync_changes_chip()
         self.editor._changed(history_scope="Credits")
         win._history_restored()
+        snapshot["assistant_edits"] = list(plan.labels)
         self.action.hide()
         message = "Applied with a snapshot. Checking the rebuilt project…"
         self.say("EasyCrawl",message)

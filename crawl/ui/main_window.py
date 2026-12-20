@@ -845,6 +845,16 @@ class MainWindow(QMainWindow):
 
     # ---- header ------------------------------------------------------------
 
+    def show_preferences(self):
+        from .preferences import Preferences
+        if self.preferences_dialog is None:
+            self.preferences_dialog = Preferences(self)
+        dialog = self.preferences_dialog
+        dialog.refresh()
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
     def show_assistant(self):
         from .assistant_dialog import AssistantDialog
         if self.assistant_dialog is None:
@@ -893,6 +903,7 @@ class MainWindow(QMainWindow):
         row.addWidget(self.sheet_refresh_button)
         row.addWidget(self.import_history_button)
         row.addStretch(1)
+        self.preferences_dialog = None
         self.assistant_dialog = None
         assistant_button = QPushButton("Assistant")
         assistant_button.setToolTip("Local credit chat and document comparison")
@@ -1189,6 +1200,9 @@ class MainWindow(QMainWindow):
         self._act(e, "Dismiss Problem", "Ctrl+D", lambda: self._sheet(lambda s: s.dismiss(
             None if s.finding_index >= 0 else s._selected_finding_indices())))
         self._act(e, "Find…", QKeySequence.Find, self.find)
+        e.addSeparator()
+        prefs = self._act(e, "Preferences…", "Ctrl+,", self.show_preferences)
+        prefs.setMenuRole(QAction.MenuRole.PreferencesRole)
 
         v = self.menuBar().addMenu("&View")
         self._act(v,'Jump to section…','Ctrl+J',self.workspace_navigation.open_section_dialog)
@@ -2484,6 +2498,8 @@ class MainWindow(QMainWindow):
         if not self._save_pending_credits():
             event.ignore()
             return
+        if self.preferences_dialog:
+            self.preferences_dialog.shutdown()
         if self.assistant_dialog:
             self.assistant_dialog.shutdown()
         if self._update_check_worker:
