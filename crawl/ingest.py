@@ -360,9 +360,27 @@ def _word_grid(path):
     from docx import Document
     from docx.text.paragraph import Paragraph
     grid=[]
-    for block in Document(path).iter_inner_content():
+    doc = Document(path)
+    body = doc.element.body
+    # python-docx omits text inside revision wrappers. Accept the visible
+    # runs in this in-memory copy, including runs in table cells.
+    from docx.oxml.ns import qn
+    for node in list(body.iter(qn("w:del"), qn("w:moveFrom"))):
+        node.getparent().remove(node)
+    for node in list(body.iter(qn("w:ins"), qn("w:moveTo"))):
+        for child in list(node):
+            node.addprevious(child)
+        node.getparent().remove(node)
+    for block in doc.iter_inner_content():
         if isinstance(block,Paragraph):
-            grid.append(_document_row(block.text.split("\t"),block.style.name.startswith("Heading")))
+            # A leading tab indents the paragraph in Word. It is not an
+            # extra spreadsheet field before an otherwise complete role/name pair.
+            values = block.text.split("\t")
+            if len(values) > 2 and not values[0].strip():
+                populated = [v for v in values if v.strip()]
+                if len(populated) == 2:
+                    values = populated
+            grid.append(_document_row(values,block.style.name.startswith("Heading")))
         else:
             for row in block.rows:
                 cells=[];previous=None

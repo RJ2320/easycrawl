@@ -52,6 +52,9 @@ class Change:
         if self.cell_edits:
             letter="BCD"[self.column]
             return f"Move {self.old[0][self.column]} from {letter}{self.start+1} to {letter}{self.sheet_row}"
+        if self.kind == "move" and self.old != self.new:
+            return (f"Move row {self.start+1} to source paragraph {self.sheet_row} and change role: "
+                    f"{row_text(self.old[0])} → {row_text(self.new[0])}")
         if self.kind == "move":
             return f"Move {row_text(self.old[0])} from current row {self.start+1} to incoming row {self.sheet_row}"
         if self.kind == "add":

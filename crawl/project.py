@@ -108,7 +108,9 @@ class Project:
     # Named project states; their payload excludes this history to avoid recursion.
     snapshots: List[dict] = field(default_factory=list)
 
-    _SIMPLE = ("project_format_version", "layout_version", "source", "source_url", "google_sheet_master", "sheet", "columns", "start_row", "list_columns", "max_panel",
+    credit_version: int = 0
+
+    _SIMPLE = ("credit_version", "project_format_version", "layout_version", "source", "source_url", "google_sheet_master", "sheet", "columns", "start_row", "list_columns", "max_panel",
                "output_dir", "basename", "timestamp_output", "version_output", "codec", "alpha", "write_fusion", "write_report", "fmt", "logos", "logo_settings", "rows", "arrangements",
                "overrides", "cell_formats", "spacer_rows", "music_blocks", "dismissed", "import_notes", "base_rows", "hidden_rows", "base_hidden_rows", "snapshots", "import_history")
 
@@ -184,6 +186,20 @@ class Project:
         if "timing" in d:
             p.timing = Timing.from_dict(d["timing"])
         return p
+
+    def version_up(self, *, rows=None):
+        """Keep a numbered checkpoint inside the project, including after a restore."""
+        suffix = re.search(r"(?i)(?:^|[_ -])v(\d+)$", self.basename)
+        current = self.credit_version or (int(suffix[1]) if suffix else 0)
+        highest = max([current] + [s.get("credit_version", 0) for s in self.snapshots])
+        self.credit_version = highest + 1
+        if rows is not None:
+            self.rows = copy.deepcopy(rows)
+        if suffix:
+            self.basename = self.basename[:suffix.start(1)] + str(self.credit_version).zfill(len(suffix[1]))
+        checkpoint = self.create_snapshot(f"v{self.credit_version}")
+        checkpoint["credit_version"] = self.credit_version
+        return checkpoint
 
     def create_snapshot(self, name: str, *, rows=None) -> dict:
         name = name.strip()

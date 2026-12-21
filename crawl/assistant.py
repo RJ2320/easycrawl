@@ -145,4 +145,23 @@ def word_changes(rows, source, columns):
         result.append(Change("change" if old and new else "add" if new else "remove",
                              start, end, old, new, sheet_row=incoming[c][0] if new else 0,
                              accepted=False))
-    return result
+    # A moved credit can also have a new role. Keep both halves of the
+    # decision together only when the name is unique on both sides.
+    from collections import Counter
+    old_names = Counter(clean(row[2]) for row in rows)
+    new_names = Counter(columns[i][-1] for i,_ in incoming if columns[i])
+    additions = {e.new[0][2]:e for e in result if e.kind=="add" and len(e.new)==1
+                 and e.new[0][0] and e.new[0][2]}
+    paired = set()
+    for e in result:
+        if e.kind!="remove" or len(e.old)!=1 or not e.old[0][0]:
+            continue
+        name = clean(e.old[0][2])
+        add = additions.get(name)
+        if add and old_names[name]==new_names[name]==1:
+            e.kind = "move"
+            e.new = add.new
+            e.insert_at = add.start
+            e.sheet_row = add.sheet_row
+            paired.add(add.sheet_row)
+    return [e for e in result if e.kind!="add" or e.sheet_row not in paired]

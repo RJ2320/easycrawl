@@ -515,7 +515,13 @@ class AssistantDialog(QDialog):
                 dialog.raise_()
         items.itemClicked.connect(reveal)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Ok).setText("Check & preview")
+        preview = buttons.button(QDialogButtonBox.Ok)
+        def update_count():
+            count = sum(items.item(i).checkState()==Qt.Checked for i in range(items.count()))
+            preview.setEnabled(count>0)
+            preview.setText(f"Preview selected ({count})")
+        items.itemChanged.connect(update_count)
+        update_count()
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         toggle = buttons.addButton("Select all", QDialogButtonBox.ActionRole)
@@ -587,6 +593,7 @@ class AssistantDialog(QDialog):
         following.clicked.connect(lambda: draw(1))
         draw(0)
         buttons = QDialogButtonBox(QDialogButtonBox.Apply | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Apply).setText("Apply to open project")
         buttons.button(QDialogButtonBox.Apply).clicked.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         box.addWidget(buttons)
@@ -624,7 +631,7 @@ class AssistantDialog(QDialog):
         snapshot["assistant_targets"] = (plan.revision_links if plan.revision_links is not None else
                                          [tools.anchor(p.rows,t) for t in plan.targets])
         self.action.hide()
-        message = "Applied with a snapshot. Checking the rebuilt project…"
+        message = "Applied to the open project. Press Ctrl+S to save. Checking the rebuilt crawl…"
         self.say("EasyCrawl",message)
         self.history.append(("assistant","Applied after approval: "+ "; ".join(plan.labels)))
         if plan.targets and plan.targets[0]:

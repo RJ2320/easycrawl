@@ -1160,6 +1160,8 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         self._act(m, "Save Project", QKeySequence.Save, self.save_project)
         self._act(m, "Save Project As…", QKeySequence.SaveAs, lambda: self.save_project(True))
+        self._act(m, "Version Up", "Ctrl+Alt+V", self.version_up).setToolTip(
+            "Save the current credits as the next numbered snapshot in this project")
         self.snapshots_action = self._act(m, "Version Snapshots…", None, self.version_snapshots)
         self.snapshots_action.setToolTip("Save, rename and restore named project milestones")
         assets=m.addMenu('Project files')
@@ -1351,6 +1353,8 @@ class MainWindow(QMainWindow):
             src = "Google Sheet" + (f" · {self.project.sheet}" if self.project.sheet else "")
         elif src and self.project.sheet and ingest.is_workbook(self.project.source):
             src = f"{src} · {self.project.sheet}"
+        if self.project.credit_version:
+            name += f" · v{self.project.credit_version}"
         self.setWindowTitle(f"{name}[*] — EasyCrawl")
         self.title_label.setText(name.replace(proj.PROJECT_SUFFIX, ""))
         self.subtitle_label.setText(src)
@@ -1970,6 +1974,39 @@ class MainWindow(QMainWindow):
         self._unsaved = False
         self._title()
         self.statusBar().showMessage(f"Saved {self.project_path}",5000)
+
+    def version_up(self):
+        if self._exporting() or getattr(self, "_revision_dialog", None):
+            self.statusBar().showMessage("Finish the export or revision review first.", 5000)
+            return
+        self.tabs.setFocus()
+        path = self.project_path
+        if not path:
+            path, _ = QFileDialog.getSaveFileName(self, "Save first version", "",
+                                                  f"Crawl project (*{proj.PROJECT_SUFFIX})")
+            if not path:
+                return
+            if not path.endswith(proj.PROJECT_SUFFIX):
+                path += proj.PROJECT_SUFFIX
+        import copy
+        candidate = copy.deepcopy(self.project)
+        try:
+            snapshot = candidate.version_up(rows=self.sheet_editor.rows())
+            candidate.save(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Could not save version", str(exc))
+            return
+        self.project_path = path
+        self.project.credit_version = candidate.credit_version
+        self.project.basename = candidate.basename
+        self.project.rows = candidate.rows
+        self.project.snapshots.append(snapshot)
+        self.output_panel.load()
+        self._panel_last = self._panel_state()
+        self._remember(path)
+        self._unsaved = False
+        self._title()
+        self.statusBar().showMessage(f"Saved v{candidate.credit_version} in Version Snapshots.", 6000)
 
     def version_snapshots(self):
         if self._exporting():

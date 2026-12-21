@@ -68,3 +68,43 @@ def test_revision_types():
     assert any('spelling' in label for label,_ in labels)
     assert any('moved' in label for label,_ in labels)
     assert any('heading removed' in label for label,_ in labels)
+
+
+def test_redline_insertion_is_read_and_moved_name_reviewed_once(tmp_path):
+    from docx.oxml import OxmlElement
+    from crawl import assistant, assistant_tools
+    doc = Word()
+    inserted = doc.add_paragraph()
+    deleted = doc.add_paragraph()
+    for paragraph, kind, role in [(inserted, "ins", "Senior Editor"), (deleted, "del", "Editor")]:
+        wrapper = OxmlElement("w:"+kind)
+        wrapper.append(paragraph.add_run("\t"+role+"\tAlex")._r)
+        paragraph._p.append(wrapper)
+    path = tmp_path / "update.docx"
+    doc.save(path)
+    assert ingest.read_rows(str(path))[0] == ("Senior Editor", "", "Alex")
+    assert not any("Editor" in row for row in ingest.read_rows(str(path)))
+    columns = {}
+    source = assistant.source_lines(path, columns)
+    project = Project(rows=[["Camera","","Jay"],["Sound","","Kim"],["Editor","","Alex"]])
+    source += [(3,"Camera Jay"),(4,"Sound Kim")]
+    columns.update({3:["Camera","Jay"],4:["Sound","Kim"]})
+    desk = assistant_tools.Desk(project,[],source,columns)
+    assert [e.kind for e in desk.revisions] == ["move"]
+    plan = assistant_tools.stage(desk,[{"action":"revision","ids":[1]}])
+    assert plan.desk.rows == [["Senior Editor","","Alex"],["Camera","","Jay"],["Sound","","Kim"]]
+    assert not plan.desk.revisions
+
+
+def test_version_up_survives_save_and_restore(tmp_path):
+    path = str(tmp_path / "credits.crawl.json")
+    p = Project(rows=[["Role","","A"]],basename="credits_v09")
+    first = p.version_up()
+    p.version_up(rows=[["Role","","B"]])
+    p.save(path)
+    p = Project.load(path)
+    assert (p.credit_version,p.basename,p.rows[0][2]) == (11,"credits_v11","B")
+    p.restore_snapshot(first["id"])
+    assert (p.credit_version,p.rows[0][2]) == (10,"A")
+    assert p.version_up()["name"] == "v12"
+    assert len(list(tmp_path.iterdir())) == 1

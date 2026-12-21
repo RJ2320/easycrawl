@@ -49,6 +49,8 @@ def main(argv=None) -> int:
         project = proj.Project(source=path)
     win = MainWindow(project)
     win.project_path = win_path
+    if win_path:
+        win._remember(win_path)
     win._title()
     win.show()
     if open_assistant:
