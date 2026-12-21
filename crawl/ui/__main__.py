@@ -3,12 +3,12 @@
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTimer, QSettings
 from PySide6.QtGui import QIcon
 
 from PySide6.QtWidgets import QApplication
 
-from .. import project as proj
+from .. import local_model, project as proj
 from . import theme
 from .main_window import MainWindow
 
@@ -40,6 +40,10 @@ def main(argv=None) -> int:
     theme.apply(app)
     project = None
     smoke_test = "--smoke-test" in argv
+    model_folder = None
+    if not smoke_test:
+        from .preferences import first_launch
+        model_folder = first_launch(QSettings("easycrawl", "Crawl"))
     path = argv[1] if len(argv) > 1 and not smoke_test else None
     win_path = None
     if path and path.endswith(proj.PROJECT_SUFFIX):
@@ -53,7 +57,10 @@ def main(argv=None) -> int:
         win._remember(win_path)
     win._title()
     win.show()
-    if open_assistant:
+    if model_folder:
+        win.show_preferences()
+        win.preferences_dialog.start_download(model_folder)
+    if open_assistant and local_model.SUPPORTED:
         QTimer.singleShot(350, win.show_assistant)
     if smoke_test:
         QTimer.singleShot(250, win.close)

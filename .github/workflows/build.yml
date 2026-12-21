@@ -52,8 +52,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e ".[ui,dev]" pyinstaller
-      - name: Test relinking, export naming, and logo color
-        run: python -m pytest tests/test_relink_output.py tests/test_logo_workspace.py -q
+      - name: Test relinking, export naming, logo color and assistant compatibility
+        run: python -m pytest tests/test_relink_output.py tests/test_logo_workspace.py tests/test_model_setup.py tests/test_vision.py tests/test_chat_flow.py -q
         env:
           QT_QPA_PLATFORM: offscreen
       - name: Fetch ffmpeg to bundle
@@ -125,7 +125,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cat > notes.md <<'NOTES'
+          version=${GITHUB_REF_NAME#v}
+          awk -v version="$version" '/^## / {show = ($2 == version); next} show' CHANGELOG.md > notes.md
+          cat >> notes.md <<'NOTES'
+
+          **Updating from v0.3.26 or later?** Choose **Help → Update EasyCrawl…** in the installed app. Save your project before installation.
+
           Changes are listed in the [changelog](https://github.com/RJ2320/easycrawl/blob/main/CHANGELOG.md).
 
           **Mac:** download `EasyCrawl-*-mac.dmg`, open it, and drag `EasyCrawl.app` onto Applications.

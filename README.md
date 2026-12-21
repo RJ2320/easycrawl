@@ -15,6 +15,14 @@ Installed apps check for stable releases at startup. Starting with **v0.3.26**, 
 
 Python and FFmpeg come with the installers. Install your project fonts separately. Mac builds are not notarized. If macOS blocks the first launch, check **System Settings → Privacy & Security** for the option to open the app.
 
+## Optional local assistant on Windows x64
+
+EasyCrawl works without AI on Windows and Mac. Windows x64 users can download Qwen3-VL 8B for local credit chat and visual review on first launch or in **Edit → Preferences**. The two model files use about 6.19 GB, plus the local engine. Choose a folder with enough space. To resume an interrupted download, choose the same folder. Existing Qwen3 text installations can add visual review in Preferences.
+
+Open **Assistant** to ask about the live sheet. Press Enter to send, Shift+Enter for a new line or Escape to stop a reply. Drop a credit file or paste a screenshot with Ctrl+V. Use **Include frame** to send the current crawl frame explicitly. The assistant can also request a frame for a visual question. Check proposed edits before applying them. Click a cell reference to locate it.
+
+Chat runs locally. Saved projects keep up to 25 conversations or 512 KB of text on this computer, keyed to the project path. Attachments are temporary. Use **History** to reopen or delete a chat. Preferences controls how long the model stays loaded and lets you free its memory immediately. CPU fallback can be slower. Local AI chat is unavailable on Mac. The standard credit editor, imports, revision review and export still work there.
+
 ## Try a sample spreadsheet
 
 Open the [Excel template](examples/EasyCrawl-template.xlsx) with **File → Import credit file…**. It contains only fictional credits. The worksheet is named **Crawl**. Leave column A empty and start with the first actual credit or heading in row 1. The labels across this table are a guide and don't go in the sheet.

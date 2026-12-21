@@ -1,5 +1,6 @@
 """Floating project chat. Model output is data, never executable instructions."""
 import copy
+import uuid
 import hashlib
 import html
 import re
@@ -7,27 +8,154 @@ from pathlib import Path
 from datetime import datetime
 
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QSettings
-from PySide6.QtGui import QTextCursor, QPixmap, QImage
+from PySide6.QtGui import QColor, QPainter, QTextBlockFormat, QTextCharFormat, QTextCursor, QPixmap, QImage
 from PySide6.QtWidgets import (
-    QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+    QDialog, QMenu, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMessageBox, QPushButton, QTextEdit, QVBoxLayout, QTextBrowser, QPlainTextEdit,
 )
 
-from .. import assistant, ingest, local_model, assistant_tools as tools
+from ..timing import frames_to_tc
+from .. import vision, chat_history, assistant, ingest, local_model, assistant_tools as tools
+
+
+class Composer(QPlainTextEdit):
+    returnPressed = Signal()
+    pasted = Signal(QImage)
+
+    def __init__(self):
+        super().__init__()
+        self.setTabChangesFocus(True)
+        self.setAcceptDrops(False)
+        self.viewport().setAcceptDrops(False)
+        self.setToolTip("Enter sends · Shift+Enter adds a line · Ctrl+V pastes text or an image")
+        self.document().documentLayout().documentSizeChanged.connect(self.adjust_height)
+        self.adjust_height()
+
+    def adjust_height(self):
+        lines = min(5, max(1, self.document().lineCount()))
+        self.setFixedHeight(lines * self.fontMetrics().lineSpacing() + 20)
+
+    def text(self):
+        return self.toPlainText()
+
+    def setText(self, value):
+        self.setPlainText(value)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Enter, Qt.Key_Return):
+            if event.modifiers() & Qt.ShiftModifier:
+                self.insertPlainText("\n")
+            else:
+                self.returnPressed.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def canInsertFromMimeData(self, data):
+        return data.hasImage() or super().canInsertFromMimeData(data)
+
+    def insertFromMimeData(self, data):
+        if data.hasImage():
+            image = data.imageData()
+            if isinstance(image, QPixmap):
+                image = image.toImage()
+            if isinstance(image, QImage) and not image.isNull():
+                self.pasted.emit(image.copy())
+                return
+        super().insertFromMimeData(data)
+
+
+class Transcript(QTextBrowser):
+    """One selectable block per message, including during streaming."""
+    cells = re.compile(r"\b([BCD][1-9]\d{0,5})\b|\brow\s+([1-9]\d{0,5})\b", re.I)
+
+    def __init__(self):
+        super().__init__(openLinks=False, openExternalLinks=False)
+        self.document().setDocumentMargin(13)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+    def paintEvent(self, event):
+        # Draw only the visible user bubbles, using Qt's actual wrapped line bounds.
+        painter = QPainter(self.viewport())
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#203d5c"))
+        scroll = self.verticalScrollBar().value()
+        block = self.cursorForPosition(self.viewport().rect().topLeft()).block()
+        if block.previous().isValid():
+            block = block.previous()
+        layout = self.document().documentLayout()
+        while block.isValid():
+            rect = layout.blockBoundingRect(block).translated(0, -scroll)
+            if rect.top() > self.viewport().height() + 10:
+                break
+            if block.blockFormat().alignment() & Qt.AlignRight:
+                lines = block.layout()
+                if lines.lineCount():
+                    bounds = lines.lineAt(0).naturalTextRect()
+                    for i in range(1, lines.lineCount()):
+                        bounds = bounds.united(lines.lineAt(i).naturalTextRect())
+                    bubble = bounds.translated(rect.topLeft()).adjusted(-11, -7, 11, 7)
+                    painter.drawRoundedRect(bubble, 12, 12)
+            block = block.next()
+        painter.end()
+        super().paintEvent(event)
+
+    def message(self, who, text, follow=True):
+        user = who == "You"
+        answer = who.startswith("Assistant")
+        block = QTextBlockFormat()
+        block.setAlignment(Qt.AlignRight if user else Qt.AlignLeft)
+        block.setLeftMargin(68 if user else 0)
+        block.setRightMargin(0 if user else 16)
+        block.setTopMargin(9 if who == "Checked" else 24)
+        block.setBottomMargin(8 if user else 2)
+        style = QTextCharFormat()
+        style.setForeground(QColor("#deefff" if user else "#e8e9ec" if answer else "#afb7c4"))
+        cursor = QTextCursor(self.document())
+        cursor.movePosition(QTextCursor.End)
+        if self.document().isEmpty():
+            cursor.setBlockFormat(block)
+        else:
+            cursor.insertBlock(block, style)
+        if not user and not answer and who != "EasyCrawl":
+            text = f"{who} · {text}"
+        # A line separator keeps multiline messages together in a single bubble.
+        text = str(text).replace("\r\n", "\n").replace("\n", "\u2028")
+        start = 0
+        for m in self.cells.finditer(text):
+            cursor.insertText(text[start:m.start()], style)
+            link = QTextCharFormat(style)
+            link.setAnchor(True)
+            link.setAnchorHref("cell:" + (m[1].upper() if m[1] else "B"+m[2]))
+            link.setForeground(QColor("#95d4ff" if user else "#70c2ff"))
+            link.setFontUnderline(True)
+            cursor.insertText(m[0], link)
+            start = m.end()
+        cursor.insertText(text[start:], style)
+        if follow:
+            bar = self.verticalScrollBar()
+            self.document().size()
+            bar.setValue(bar.maximum())
 
 
 class Job(QThread):
     status = Signal(str)
+    partial = Signal(str)
 
-    def __init__(self, task):
+    def __init__(self, task, question=""):
         super().__init__()
         self.task = task
+        self.question = question
+        self.stopped = False
+        self.discard = False
         self.error = ""
         self.result = None
 
     def run(self):
         try:
-            self.result = self.task(self.status.emit, self.isInterruptionRequested)
+            args = (self.partial.emit,) if self.question else ()
+            self.result = self.task(self.status.emit, self.isInterruptionRequested, *args)
         except Exception as exc:
             self.error = str(exc) or "Request stopped."
 
@@ -38,10 +166,12 @@ class AssistantDialog(QDialog):
         self.window = window
         self.editor = window.sheet_editor
         self.session = local_model.Session()
-        self.idle = QTimer(self, singleShot=True, interval=180000)
-        self.idle.timeout.connect(self.session.stop)
+        self.warmup = None
+        self.idle = QTimer(self, singleShot=True)
+        self.set_idle_minutes(QSettings("easycrawl", "Crawl").value("assistant/idleMinutes", 15, type=int))
+        self.idle.timeout.connect(self.release_model)
         self.job = None
-        self.setWindowTitle("EasyCrawl Assistant · Preview")
+        self.setWindowTitle("EasyCrawl Assistant")
         self.resize(540, 630)
         self.setAcceptDrops(True)
         layout = QVBoxLayout(self)
@@ -49,6 +179,13 @@ class AssistantDialog(QDialog):
         layout.addLayout(header)
         self.state = QLabel()
         header.addWidget(self.state, 1)
+        self.pulse = QLabel()
+        self.pulse.setStyleSheet("color: #90bde3")
+        self.pulse.setFixedWidth(32)
+        header.addWidget(self.pulse)
+        self.animation = QTimer(self, interval=350)
+        self.animation.timeout.connect(self.animate)
+        self.animation_step = 0
 
         def button(bar, title, slot):
             b = QPushButton(title)
@@ -57,71 +194,171 @@ class AssistantDialog(QDialog):
             bar.addWidget(b)
             return b
 
-        self.clear = button(header, "New chat", self.reset)
+        self.clear = button(header, "New chat", self.new_chat)
+        self.archive = button(header, "History", self.history_menu)
+        self.archive.setToolTip("Local to this project on this computer · up to 25 chats or 512 KB. Attachments expire when you switch chats.")
         self.notes = button(header, "Memory…", self.memory_dialog)
-        self.chat = QTextBrowser(openLinks=False, openExternalLinks=False)
+        self.chat = Transcript()
         self.chat.setAcceptDrops(False)
         self.chat.viewport().setAcceptDrops(False)
         self.chat.anchorClicked.connect(lambda url: self.locate(url.path()))
-        self.chat.setStyleSheet("QTextBrowser { padding: 8px; }")
+        self.chat.setStyleSheet("QTextBrowser { padding: 4px; }")
         layout.addWidget(self.chat, 1)
         files = QHBoxLayout()
         layout.addLayout(files)
         self.attach = button(files, "Attach file…", self.choose)
         self.attach.setToolTip("Drop one credit file anywhere in this chat to compare it.")
+        self.frame_button = button(files, "Include frame", lambda: None)
+        self.frame_button.setCheckable(True)
+        self.frame_button.setToolTip("Include the current crawl frame with your next message. Visual questions can also request a frame automatically.")
         self.tracker = button(files, "Change tracker", self.show_tracker)
         self.tracker.setToolTip("See assistant edits applied to this project")
         self.file = QLabel()
+        self.file.setStyleSheet("QLabel { padding: 8px; border: 1px solid #545d68; border-radius: 6px; }")
         self.file.setTextFormat(Qt.RichText)
         self.file.setOpenExternalLinks(False)
         self.file.linkActivated.connect(self.file_link)
         self.file.setWordWrap(True)
         layout.addWidget(self.file)
+        self.activity = QLabel()
+        self.activity.setTextFormat(Qt.RichText)
+        self.activity.setWordWrap(True)
+        self.activity.linkActivated.connect(self.toggle_activity)
+        layout.addWidget(self.activity)
         self.action = button(layout, "Review proposed changes…", self.execute)
         bar = QHBoxLayout()
         layout.addLayout(bar)
-        self.entry = QLineEdit()
-        self.entry.setAcceptDrops(False)
-        self.entry.setMaxLength(2000)
+        self.entry = Composer()
+        self.entry.pasted.connect(self.paste_image)
         self.entry.setPlaceholderText("Ask about the credits or selected cells…")
         self.entry.returnPressed.connect(self.send)
         bar.addWidget(self.entry, 1)
-        self.submit = button(bar, "Send", self.send)
-        self.cancel = button(bar, "Stop", self.stop)
+        self.submit = button(bar, "Send", self.submit_clicked)
+        self.stream_start = None
+        self.stream_text = ""
+        self.redirect = ""
         self.reset()
 
+    def animate(self):
+        self.animation_step = self.animation_step % 3 + 1
+        self.pulse.setText("· " * self.animation_step)
+
+    def activity_state(self):
+        if self.job or self.warmup:
+            self.animation.start()
+        else:
+            self.animation.stop()
+            self.pulse.clear()
+
+    def toggle_activity(self, link=""):
+        expanded = link == "show"
+        href, arrow = ("hide", "▾") if expanded else ("show", "▸")
+        more = "  " + html.escape(" · ".join(self.checks)) if expanded else ""
+        self.activity.setText(f'<a href="{href}" style="color:#a2b3c5;text-decoration:none">{arrow} Activity ({len(self.checks)})</a>{more}')
+        self.activity.show()
+
     def say(self, who, text):
-        self.chat.moveCursor(QTextCursor.End)
-        content = html.escape(str(text)).replace("\n","<br>")
-        def link(m):
-            target = m[1].upper() if m[1] else "B"+m[2]
-            return f'<a style="color:#68beff" href="cell:{target}">{m[0]}</a>'
-        content = re.sub(r"\b([BCD][1-9]\d{0,5})\b|\brow\s+([1-9]\d{0,5})\b",
-                         link, content, flags=re.I)
-        self.chat.append(f'<p style="color:#90bde3"><b>{html.escape(who)}</b></p><p>{content}</p>')
-        self.chat.moveCursor(QTextCursor.End)
-        self.chat.ensureCursorVisible()
+        if self.stream_start is not None:
+            self.update_preview("")
+        self.chat.message(who, text)
 
     def reset(self):
-        self.stop()
+        self.history_path = None
+        try:
+            path = self.window.project_path
+            location = chat_history.location(path) if path else None
+            self.chats = chat_history.read(location)
+            self.history_path = location
+        except (OSError, ValueError):
+            self.chats = []
+        self.new_chat(self.chats[0] if self.chats else None)
+        if self.window.project_path and not self.history_path:
+            self.say("History", "Unable to load local history. This chat is session only.")
+
+    def project_saved(self):
+        if not self.history_path:
+            if self.window.project_path:
+                try:
+                    path = chat_history.location(self.window.project_path)
+                    chats = chat_history.read(path)
+                except (OSError, ValueError):
+                    return
+                self.history_path = path
+                self.chats.extend(chats)
+                self.save_chats()
+        elif self.history_path != chat_history.location(self.window.project_path):
+            self.reset()
+
+    def save_chats(self):
+        try:
+            chat_history.write(self.history_path, self.chats)
+        except (OSError, ValueError):
+            self.say("History", "Couldn’t save local chat history.")
+
+    def remember(self, who, text):
+        self.thread["messages"].append([who, text])
+        self.chats = [self.thread] + [c for c in self.chats if c != self.thread]
+        self.save_chats()
+
+    def history_menu(self):
+        menu = QMenu(self)
+        for chat in self.chats:
+            title = chat["messages"][0][1][:46].replace("&", "&&")
+            action = menu.addAction(chat["date"] + "  " + title)
+            action.triggered.connect(lambda checked=False, c=chat: self.new_chat(c))
+        if not self.chats:
+            menu.addAction("No conversations yet").setEnabled(False)
+        if self.thread in self.chats:
+            menu.addSeparator()
+            menu.addAction("Delete current chat…", self.delete_chat)
+        menu.exec(self.archive.mapToGlobal(self.archive.rect().bottomLeft()))
+
+    def delete_chat(self):
+        if QMessageBox.question(self, "Delete chat", "Delete this conversation from local history?",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            self.chats.remove(self.thread)
+            self.save_chats()
+            self.new_chat()
+
+    def new_chat(self, chat=None):
+        if self.job:
+            self.stop()
+            self.job.discard = True
+        self.entry.clear()
+        self.thread = chat or {"id": uuid.uuid4().hex, "date": datetime.now().strftime("%b %d %H:%M"),
+                               "messages": []}
         self.verify_pending = None
         self.history = []
+        self.frame_button.setChecked(False)
+        self.reference = None
         self.path = ""
         self.source = []
         self.columns = {}
         self.pending = None
+        self.stream_start = None
         self.chat.clear()
+        self.activity.hide()
+        for who, text in self.thread["messages"]:
+            self.say(who, text)
+            self.history.append(("user" if who == "You" else "assistant", text))
+        if self.history:
+            self.history = self.history[-19:] + [("user", "Resuming history. No previous attachments or proposals are active. Check current project data again.")]
         self.file.clear()
         self.file.hide()
         self.action.hide()
         self.controls()
 
     def controls(self):
+        self.activity_state()
         busy = self.job is not None
-        for widget in (self.clear, self.attach, self.entry, self.submit, self.action, self.notes):
+        for widget in (self.clear, self.archive, self.attach, self.frame_button, self.action, self.notes):
             widget.setEnabled(not busy)
         self.file.setEnabled(not busy)
-        self.cancel.setVisible(busy)
+        self.submit.setText("■ Stop" if busy else "Send")
+        self.submit.setEnabled(True)
+        self.submit.setToolTip("Esc to stop. Type and press Enter to redirect." if busy else "Send (Enter)")
+        if busy and self.job.question:
+            self.entry.setPlaceholderText("Type and press Enter to redirect…")
         if not busy:
             self.refresh_model()
 
@@ -129,7 +366,15 @@ class AssistantDialog(QDialog):
         if self.job:
             return
         ready = local_model.ready()
-        self.state.setText("Local  ·  Qwen3 8B" if ready else "Local chat unavailable")
+        visual = ready and local_model.vision_enabled()
+        self.frame_button.setVisible(visual)
+        self.attach.setToolTip("Attach a credit file or a PNG, JPEG or WebP reference." if visual else
+                               "Attach a credit file for comparison.")
+        self.state.setText("Local  ·  " + local_model.model_label() if ready else "Local chat unavailable")
+        if not visual:
+            self.frame_button.setChecked(False)
+            if self.reference:
+                self.file_link("detach")
         self.submit.setEnabled(ready)
         self.entry.setEnabled(ready)
         self.entry.setPlaceholderText("Ask about the credits or selected cells…" if ready else
@@ -138,13 +383,78 @@ class AssistantDialog(QDialog):
         if ready and self.isVisible():
             self.entry.setFocus()
 
+    def set_idle_minutes(self, minutes):
+        self.idle.setInterval(max(1, min(120, minutes)) * 60000)
+
+    def preload(self):
+        if self.job or self.warmup or not local_model.ready():
+            return
+        self.idle.stop()
+        self.warmup = Job(lambda status, cancelled: self.session.preload(cancelled))
+        self.warmup.finished.connect(self.preloaded)
+        self.state.setText("Loading " + local_model.model_label() + "…")
+        self.activity_state()
+        self.warmup.start()
+
+    def preloaded(self):
+        worker = self.sender()
+        if worker is not self.warmup:
+            return
+        self.warmup = None
+        worker.deleteLater()
+        self.activity_state()
+        if not self.job:
+            self.idle.start()
+            self.state.setText("Local  ·  " + local_model.model_label() if not worker.error
+                               else "Will retry on send")
+
+    def release_model(self):
+        self.idle.stop()
+        if self.warmup:
+            self.warmup.requestInterruption()
+            self.warmup.wait()
+            self.warmup.deleteLater()
+            self.warmup = None
+        self.session.stop()
+        self.activity_state()
+
     def showEvent(self, event):
         super().showEvent(event)
         self.refresh_model()
+        self.preload()
 
-    def run_job(self, task, callback):
+    def show_partial(self, text):
+        if self.job and not self.job.stopped and self.sender() is self.job:
+            self.update_preview(text)
+
+    def update_preview(self, text):
+        cursor = QTextCursor(self.chat.document())
+        cursor.movePosition(QTextCursor.End)
+        bar = self.chat.verticalScrollBar()
+        follow = bar.maximum() - bar.value() < 8
+        if self.stream_start is not None and text and text.startswith(self.stream_text):
+            tail = text[len(self.stream_text):].replace("\n", "\u2028")
+            style = QTextCharFormat()
+            style.setForeground(QColor("#e8e9ec"))
+            cursor.insertText(tail, style)
+            self.stream_text = text
+            if follow:
+                self.chat.document().size()
+                bar.setValue(bar.maximum())
+            return
+        self.stream_text = text
+        if self.stream_start is not None:
+            cursor.setPosition(self.stream_start, QTextCursor.KeepAnchor)
+            cursor.removeSelectedText()
+            self.stream_start = None
+        if text:
+            self.stream_start = cursor.position()
+            self.chat.message("Assistant", text, follow)
+
+    def run_job(self, task, callback, question=""):
         self.idle.stop()
-        self.job = Job(task)
+        self.job = Job(task, question)
+        self.job.partial.connect(self.show_partial)
         self.callback = callback
         self.job.status.connect(self.state.setText)
         self.job.finished.connect(self.finish)
@@ -156,35 +466,62 @@ class AssistantDialog(QDialog):
         job = self.sender()
         if job is not self.job:
             return
+        self.update_preview("")
         self.job = None
         self.controls()
-        if not job.isInterruptionRequested():
+        if job.stopped and job.question and not job.discard:
+            self.say("Assistant", "Stopped.")
+            self.remember("Assistant", "Stopped.")
+            self.history.extend([("user", job.question), ("assistant", "Stopped before completion. No changes applied.")])
+        if not job.stopped:
             if job.error:
                 self.say("Couldn’t complete request", job.error)
-                self.session.stop()
+                if not self.warmup:
+                    self.session.stop()
             else:
                 try:
                     self.callback(job.result)
                 except (ValueError, OSError, RuntimeError) as exc:
                     self.say("Couldn’t complete request",str(exc))
         job.deleteLater()
-        if not self.job:
+        if self.redirect:
+            question, self.redirect = self.redirect, ""
+            self.send(question)
+        if not self.job and not self.warmup:
             self.idle.start()
 
-    def stop(self):
+    def submit_clicked(self):
+        if self.job:
+            self.stop()
+        else:
+            self.send()
+
+    def reject(self):
+        if self.job:
+            self.stop()
+        else:
+            super().reject()
+
+    def stop(self, redirect=""):
+        self.redirect = redirect
         self.idle.stop()
         if self.job:
+            self.job.stopped = True
             self.job.requestInterruption()
-        self.session.stop()
+            self.session.interrupt()
+            self.state.setText("Stopping…")
+        else:
+            self.release_model()
 
     def shutdown(self):
-        self.stop()
         if self.job:
+            self.stop()
             self.job.wait()
-        self.session.stop()
+        self.release_model()
 
     def hideEvent(self, event):
-        self.stop()
+        if self.job:
+            self.stop()
         super().hideEvent(event)
 
     def drop_path(self, event):
@@ -192,7 +529,9 @@ class AssistantDialog(QDialog):
         if self.job or len(urls) != 1 or not urls[0].isLocalFile():
             return None
         path = urls[0].toLocalFile()
-        if Path(path).suffix.lower() in ingest.SHEET_SUFFIXES and event.possibleActions() & Qt.CopyAction:
+        suffix = Path(path).suffix.lower()
+        supported = suffix in ingest.SHEET_SUFFIXES or (local_model.vision_enabled() and suffix in vision.IMAGE_SUFFIXES)
+        if supported and event.possibleActions() & Qt.CopyAction:
             return path
         return None
 
@@ -224,12 +563,48 @@ class AssistantDialog(QDialog):
             if candidate.is_dir():
                 folder = candidate
                 break
-        path, _ = QFileDialog.getOpenFileName(self, "Compare with current credits",
-                                               str(folder), ingest.SOURCE_FILTER)
+        filters = ingest.SOURCE_FILTER
+        if local_model.vision_enabled():
+            filters = "Credits and images (" + " ".join("*"+s for s in sorted(set(ingest.SHEET_SUFFIXES) | vision.IMAGE_SUFFIXES)) + ");;" + filters + ";;Images (*.png *.jpg *.jpeg *.webp)"
+        path, _ = QFileDialog.getOpenFileName(self, "Attach file", str(folder), filters)
         if path:
             self.load_file(path)
 
+    def attach_image(self, path, part):
+        self.path, self.reference = path, part
+        self.source, self.columns, self.pending = [], {}, None
+        self.action.hide()
+        self.file.setText("<b>" + html.escape(Path(path).name) +
+                          '</b> · Image ready &nbsp; <a href="detach">Remove</a>')
+        self.file.show()
+        self.history.append(("user", "New reference image. Ignore earlier attachments."))
+
+    def paste_image(self, image):
+        if self.job:
+            self.say("Attachment", "Finish or stop this reply before pasting a screenshot.")
+            return
+        if not local_model.vision_enabled():
+            self.say("Attachment", "Enable visual review in Preferences to paste an image.")
+            return
+        if image.width() * image.height() > 40000000:
+            self.say("Attachment", "Use an image under 40 megapixels.")
+            return
+        def encode_image(progress, cancelled):
+            from PIL import Image
+            rgba = image.convertToFormat(QImage.Format_RGBA8888)
+            pil = Image.frombytes("RGBA", (rgba.width(), rgba.height()), bytes(rgba.constBits()))
+            return vision.image_part(pil)
+        self.run_job(encode_image, lambda part: self.attach_image("Pasted screenshot", part))
+
     def load_file(self, path):
+        if Path(path).suffix.lower() in vision.IMAGE_SUFFIXES:
+            if not local_model.vision_enabled():
+                self.say("Attachment", "Image references require Qwen3-VL.")
+                return
+
+            self.run_job(lambda progress, cancelled: vision.reference(path),
+                         lambda part: self.attach_image(path, part))
+            return
         columns = {}
 
         def read(progress, cancelled):
@@ -239,10 +614,11 @@ class AssistantDialog(QDialog):
             if not source:
                 self.say("Empty file", "No readable text found.")
                 return
+            self.reference = None
             self.path, self.source, self.columns = path, source, columns
             self.history.append(("user", "New attachment. Disregard previous comparison results."))
             self.action.hide()
-            self.file.setText(html.escape(Path(path).name) +
+            self.file.setText("<b>" + html.escape(Path(path).name) + "</b> · Ready<br>" +
                               ' &nbsp; <a style="color:#68beff" href="diff">Differences</a>'
                               ' &nbsp; <a style="color:#68beff" href="review">Review edits</a>'
                               ' &nbsp; <a style="color:#68beff" href="detach">Remove</a>')
@@ -253,8 +629,6 @@ class AssistantDialog(QDialog):
                          "Check Differences for skipped material, including logo references and production notes.")
             else:
                 self.say("File attached", "Differences shows the full text comparison. Review edits opens the importer.")
-            if not self.entry.text().strip():
-                self.entry.setText("Compare this revision with the crawl. What changed?")
             self.controls()
 
         self.run_job(read, loaded)
@@ -268,11 +642,10 @@ class AssistantDialog(QDialog):
             self.revise()
         elif link == "detach":
             self.file.hide()
+            self.reference = None
             self.path, self.source, self.columns = "", [], {}
             self.pending = None
             self.action.hide()
-            if self.entry.text() == "Compare this revision with the crawl. What changed?":
-                self.entry.clear()
             self.history.append(("user", "Attachment removed. Ignore earlier file comparisons."))
 
     def show_tracker(self):
@@ -353,16 +726,45 @@ class AssistantDialog(QDialog):
         self.review_edits(desk, [{"action":"revision", "ids":"all"}], check=False)
 
     def capture(self):
-        p = copy.deepcopy(self.window.project)
-        p.rows = self.editor.rows()
+        p = tools.project_copy(self.window.project, self.editor.rows())
         cells = sorted((i.row(),i.column()) for i in self.editor.table.selectedIndexes())
-        desk = tools.Desk(p, cells, self.source, self.columns)
-        if self.window.build is not None and self.window.build.crawl.source_rows == p.rows:
-            desk.build = self.window.build
+        win = self.window
+        path = str(win.project_path or "")
+        live = dict(project_name=Path(path).name if path else "Untitled", project_path=path or None,
+                    unsaved_changes=getattr(win, "_unsaved", None),
+                    attachment=Path(self.path).name if self.path else None)
+        desk = tools.Desk(p, cells, self.source, self.columns, live=live)
+        if win.build is not None and win.build.crawl.source_rows == p.rows:
+            desk.build = win.build
+        if hasattr(win, "preview"):
+            panel = win.preview
+            view = panel.view
+            frame = panel.slider.value()
+            preview = dict(frame=frame, timecode=frames_to_tc(frame, panel.fps),
+                           playing=panel.play.isChecked(), selected_logos=sorted(
+                               set(view.selection) | ({view.selected} if view.selected else set())),
+                           guides=dict(action_safe=view.show_safe, title_safe=view.show_title_safe,
+                                       ratios=list(view.ratio_guides)),
+                           available=win.build is not None and not view.busy)
+            if preview["available"]:
+                top = (frame - view.head) * view.speed - view.height_px
+                preview["visible"] = [
+                    dict(row=r.row, label=r.label, target=r.target,
+                         frame_bounds_px=[r.box[0],r.box[1]-top,r.box[2],r.box[3]-top])
+                    for r in view.hit_regions if r.box[3] > top and r.box[1] < top + view.height_px
+                    and r.box[2] > 0 and r.box[0] < view.width_px]
+            live["active_tab"] = win.tabs.tabText(win.tabs.currentIndex())
+            if win.preview_stack.currentIndex() == 1:
+                canvas = win.logo_workspace.view
+                preview = dict(mode="Arrange logos", selected_logos=sorted(canvas.selection),
+                               block_logos=[lg.label for lg in canvas.logos])
+            live["preview"] = preview
         return desk
 
     def current(self, desk):
-        if self.capture().p.to_dict() != desk.p.to_dict() or self.source != desk.source:
+        current = self.window.project.to_dict()
+        current["rows"] = self.editor.rows()
+        if current != desk.p.to_dict() or self.source != desk.source:
             self.say("Project changed", "Please ask again to use the current credits and settings.")
             return False
         return True
@@ -431,18 +833,31 @@ class AssistantDialog(QDialog):
                 settings.remove(key)
             self.say("Project memory", "Preferences saved locally." if note else "Preferences removed.")
 
-    def send(self):
+    def send(self, question=""):
         if self.job:
+            draft = self.entry.text().strip()
+            if self.job.question and 0 < len(draft) <= 4000 and not self.redirect:
+                self.entry.clear()
+                self.stop(draft)
             return
         if not local_model.ready():
             self.refresh_model()
             return
-        question = self.entry.text().strip()
+        draft = not question
+        question = question or self.entry.text().strip()
         if not question:
             return
+        if len(question) > 4000:
+            self.state.setText("Please shorten to 4,000 characters")
+            return
+        self.activity.hide()
         self.action.hide()
-        self.entry.clear()
+        if draft:
+            self.entry.clear()
+        if not self.warmup:
+            self.idle.start()
         self.say("You", question)
+        self.remember("You", question)
         preference = tools.explicit_preference(question)
         if preference:
             key = self.memory_key()
@@ -459,16 +874,31 @@ class AssistantDialog(QDialog):
                 QSettings("easycrawl", "Crawl").setValue(key,note)
                 self.say("Memory","Saved for this project. You can edit or clear it in Memory.")
             return
+        if not self.frame_button.isChecked() and not self.reference:
+            fact = tools.quick_fact(question, self.window.project, self.window.build,
+                                    self.window.project_path, getattr(self.window, "_unsaved", None))
+            if fact:
+                self.say("Assistant", fact)
+                self.remember("Assistant", fact)
+                self.history = (self.history + [("user", question), ("assistant", fact)])[-20:]
+                return
         desk = self.capture()
+        if local_model.vision_enabled():
+            desk.vision = True
+            desk.reference = self.reference
+            desk.include_frame = self.frame_button.isChecked()
+            self.frame_button.setChecked(False)
         history, memory = list(self.history), self.memory()
 
         def answered(reply):
             if not self.current(desk):
                 return
             navigation = f"\nGo to {reply.jump}" if reply.jump else ""
-            self.say("Assistant · no edits applied", reply.text + navigation)
+            self.say("Assistant · proposed edits" if reply.actions else "Assistant", reply.text + navigation)
             if reply.calls:
-                self.say("Checked", " · ".join(dict.fromkeys(reply.calls)))
+                self.checks = list(dict.fromkeys(reply.calls))
+                self.toggle_activity()
+            self.remember("Assistant", reply.text + navigation)
             record = reply.text + navigation
             if reply.actions:
                 record = "Proposed for review: "+tools.encode(reply.actions)+" "+record
@@ -482,8 +912,8 @@ class AssistantDialog(QDialog):
                 self.action.show()
 
 
-        self.run_job(lambda status, cancelled: desk.converse(
-            self.session, question, history, memory, status, cancelled), answered)
+        self.run_job(lambda status, cancelled, preview: desk.converse(
+            self.session, question, history, memory, status, cancelled, preview), answered, question)
 
     def execute(self):
         desk, actions = self.pending
@@ -633,6 +1063,7 @@ class AssistantDialog(QDialog):
         self.action.hide()
         message = "Applied to the open project. Press Ctrl+S to save. Checking the rebuilt crawl…"
         self.say("EasyCrawl",message)
+        self.remember("EasyCrawl", "Applied after approval: " + "; ".join(plan.labels))
         self.history.append(("assistant","Applied after approval: "+ "; ".join(plan.labels)))
         if plan.targets and plan.targets[0]:
             win.seek_row(int(plan.targets[0][1:]))

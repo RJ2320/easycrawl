@@ -905,7 +905,9 @@ class MainWindow(QMainWindow):
         row.addStretch(1)
         self.preferences_dialog = None
         self.assistant_dialog = None
+        from .. import local_model
         assistant_button = QPushButton("Assistant")
+        assistant_button.setVisible(local_model.SUPPORTED)
         assistant_button.setToolTip("Local credit chat and document comparison")
         assistant_button.clicked.connect(self.show_assistant)
         row.addWidget(assistant_button)
@@ -1970,6 +1972,8 @@ class MainWindow(QMainWindow):
                 path += proj.PROJECT_SUFFIX
             self.project_path = path
         self.project.save(self.project_path)
+        if self.assistant_dialog:
+            self.assistant_dialog.project_saved()
         self._remember(self.project_path)
         self._unsaved = False
         self._title()
@@ -1997,6 +2001,8 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Could not save version", str(exc))
             return
         self.project_path = path
+        if self.assistant_dialog:
+            self.assistant_dialog.project_saved()
         self.project.credit_version = candidate.credit_version
         self.project.basename = candidate.basename
         self.project.rows = candidate.rows

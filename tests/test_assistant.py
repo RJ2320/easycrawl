@@ -166,3 +166,26 @@ def test_tracker_resolves_legacy_changes_without_guessing_duplicate_names():
     assert legacy_target("Change row 1: Editor — Alex  →  Editor — Blair",before,rows) == "D2"
     assert legacy_target("Add after row 0: Director — Sam",before,rows) == "D1"
     assert legacy_target("D1 · Alex → Blair",before,rows+[rows[1]]) is None
+
+
+def test_chat_uses_live_credit_version_over_old_context():
+    import json
+    from crawl.assistant_tools import Desk
+    from crawl.project import Project
+
+    project = Project(rows=[["Editor", "", "Avery"]], basename="credits_v07")
+    desk = Desk(project)
+    seen = []
+
+    class Model:
+        def ask(self, messages, cancelled, structured):
+            context = json.loads(messages[-1]["content"].split("\nRequest: ")[0])
+            seen.append(context["current_credit_version"])
+            return '{"answer":"OK"}'
+
+    for version in (0, 12, 13, 11):
+        project.credit_version = version
+        desk.converse(Model(), "what version of the credits am i on?",
+                      [("assistant", "You are on v7.")], "", lambda s: None, lambda: False)
+        assert desk.read("history", {})["current_credit_version"] == seen[-1]
+    assert seen == ["unnumbered", "v12", "v13", "v11"]

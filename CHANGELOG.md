@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.3.27
+
+- Keep numbered credit versions and snapshots in a single project. Projects opened directly now appear in Recent Projects.
+- Improve Word redline imports, including moved credits, and reduce false warnings for multiple names sharing a role.
+- On Windows x64, optionally install Qwen3-VL 8B for local credit chat and visual review. The separate download uses about 6.2 GB. Choose a storage folder, skip setup, or resume later in Edit → Preferences.
+- Ask about the live sheet, compare versions, paste screenshots or attach a revision. Follow cell links to the preview, review proposed edits before applying them and revisit applied edits in Change tracker.
+- Stream replies, interrupt with Escape and resume conversations from local project history. Adjust the model timeout or free memory in Preferences. CPU fallback is available when GPU memory is low.
+- The standard editor, revision tools and exports remain available without the model on Windows and Mac. Local AI chat currently requires Windows x64.
+
 ## 0.3.26
 
 - Select a single logo in the Credits preview to open a draggable inspector without resizing the viewer. The Logos tab keeps its controls docked.

@@ -19,3 +19,10 @@ def qt_application_lifetime():
 
     import shiboken6
     shiboken6.delete(app)
+
+
+@pytest.fixture(autouse=True)
+def prevent_real_model_preload(monkeypatch):
+    """UI tests must not allocate the user's GPU or start a model server."""
+    from crawl.local_model import Session
+    monkeypatch.setattr(Session, "preload", lambda self, cancelled: None)

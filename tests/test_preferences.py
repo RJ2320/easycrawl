@@ -7,15 +7,23 @@ from crawl.ui.main_window import MainWindow
 
 
 def test_preferences_manage_optional_model_without_chat_install_buttons(monkeypatch, tmp_path):
-    model = tmp_path / "test-model"
+    from PySide6.QtCore import QSettings
+    from crawl.ui import preferences
+    settings = QSettings(str(tmp_path / "prefs.ini"), QSettings.IniFormat)
+    monkeypatch.setattr(preferences, "QSettings", lambda *a: settings)
+    model = tmp_path / local_model.MODEL_NAME
     monkeypatch.setattr(local_model, "MODEL", model)
     monkeypatch.setattr(local_model, "SUPPORTED", True)
     monkeypatch.setattr(local_model, "ready", model.is_file)
     monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.Yes)
 
-    def install(progress, cancelled):
+    monkeypatch.setattr("crawl.ui.preferences.choose_folder", lambda parent: tmp_path)
+
+    def install(progress, cancelled, folder):
+        assert folder == tmp_path
         progress("Installing")
         model.write_bytes(b"test")
+        return model
 
     monkeypatch.setattr(local_model, "install", install)
     window = MainWindow()
@@ -38,6 +46,7 @@ def test_preferences_manage_optional_model_without_chat_install_buttons(monkeypa
         QTimer.singleShot(3000,loop.quit)
         loop.exec()
         assert prefs.job is None and chat.submit.isEnabled()
+        assert settings.value(preferences.FOLDER) == str(tmp_path)
         action.trigger()
         assert prefs.manage.text() == "Remove model…"
         monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.No)
