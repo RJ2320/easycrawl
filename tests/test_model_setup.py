@@ -30,6 +30,7 @@ def test_setup_folder_and_restart(monkeypatch, tmp_path):
     monkeypatch.setattr(model, "SUPPORTED", True)
     monkeypatch.setattr(model, "ready", lambda: False)
     monkeypatch.setattr(model, "MODEL", tmp_path / "legacy")
+    monkeypatch.setattr(model, "MAC", False)
     monkeypatch.setattr(model.sys, "frozen", True, raising=False)
     monkeypatch.setattr(model.sys, "executable", str(tmp_path / "app" / "EasyCrawl.exe"))
     dialog = prefs.ModelSetup()
@@ -43,7 +44,7 @@ def test_setup_folder_and_restart(monkeypatch, tmp_path):
     assert prefs.first_launch(settings) == dest
     settings.setValue(prefs.FOLDER, str(dest))
     assert prefs.first_launch(settings) is None
-    assert model.MODEL == dest / model.MODEL_NAME
+    assert model.GEMMA == dest
 
 
 def test_custom_download_stages_on_target_and_reuses_verified_file(monkeypatch, tmp_path):
@@ -55,10 +56,10 @@ def test_custom_download_stages_on_target_and_reuses_verified_file(monkeypatch, 
     monkeypatch.setattr(model, "ROOT", root)
     monkeypatch.setattr(model, "SERVER", server)
     monkeypatch.setattr(model, "SUPPORTED", True)
-    monkeypatch.setattr(model, "VL_SIZE", len(data))
-    monkeypatch.setattr(model, "PROJECTOR_SIZE", len(data))
-    monkeypatch.setattr(model, "VL_SHA", hashlib.sha256(data).hexdigest())
-    monkeypatch.setattr(model, "PROJECTOR_SHA", hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(model, "GEMMA_SIZE", len(data))
+    monkeypatch.setattr(model, "GEMMA_PROJECTOR_SIZE", len(data))
+    monkeypatch.setattr(model, "GEMMA_SHA", hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(model, "GEMMA_PROJECTOR_SHA", hashlib.sha256(data).hexdigest())
     calls = []
 
     def request(*args, **kwargs):
@@ -70,11 +71,11 @@ def test_custom_download_stages_on_target_and_reuses_verified_file(monkeypatch, 
 
     monkeypatch.setattr(model.urllib.request, "urlopen", request)
     target = model.install(print, lambda: False, folder)
-    assert target == folder / model.MODEL_NAME
-    assert (folder / model.VL_NAME).read_bytes() == data
-    assert (folder / model.PROJECTOR).read_bytes() == data
+    assert target == folder / model.GEMMA_NAME
+    assert (folder / model.GEMMA_NAME).read_bytes() == data
+    assert (folder / model.GEMMA_PROJECTOR).read_bytes() == data
     assert model.install(print, lambda: False, folder) == target
-    target = folder / model.VL_NAME
+    target = folder / model.GEMMA_NAME
     target.write_bytes(b"unrelated")
     with pytest.raises(ValueError, match="different file"):
         model.install(print, lambda: False, folder)
@@ -147,3 +148,44 @@ def test_platform_without_local_chat_keeps_editor(monkeypatch):
         assert window.output_panel is not None and window.assistant_dialog is None
     finally:
         window.close()
+
+def test_upgrade_keeps_existing_qwen_until_gemma_complete(tmp_path, monkeypatch):
+    settings = QSettings(str(tmp_path / "test.ini"), QSettings.IniFormat)
+    legacy = tmp_path / "existing"
+    legacy.mkdir()
+    settings.setValue("assistant/modelFolder", str(legacy))
+    settings.setValue(prefs.FOLDER, str(tmp_path))
+    monkeypatch.setattr(model, "SUPPORTED", True)
+    monkeypatch.setattr(model, "SERVER", tmp_path / "server")
+    model.SERVER.touch()
+    for key in ("VL_SIZE", "PROJECTOR_SIZE", "GEMMA_SIZE", "GEMMA_PROJECTOR_SIZE"):
+        monkeypatch.setattr(model, key, 1)
+    for name in (model.VL_NAME, model.PROJECTOR):
+        (legacy / name).write_bytes(b"a")
+    (tmp_path / model.GEMMA_NAME).write_bytes(b"x")
+    monkeypatch.setattr(prefs, "choose_folder", lambda: pytest.fail("Unexpected prompt"))
+    assert prefs.first_launch(settings) is None
+    assert model.ready() and model.model_label() == "Qwen3-VL 8B"
+    (tmp_path / model.GEMMA_PROJECTOR).write_bytes(b"y")
+    assert model.ready() and model.model_label() == "Gemma 4 12B"
+    assert model.active_files() == [tmp_path / model.GEMMA_NAME, tmp_path / model.GEMMA_PROJECTOR]
+    assert settings.value("assistant/modelFolder") == str(legacy)
+
+
+def test_mac_engine_layout(tmp_path, monkeypatch):
+    import tarfile
+    monkeypatch.setattr(model, "MAC", True)
+    monkeypatch.setattr(model.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(model, "ROOT", tmp_path)
+    monkeypatch.setattr(model, "ENGINE", tmp_path / "runtime")
+    assert model.default_folder().is_relative_to(tmp_path)
+    archive = tmp_path / "engine.tar.gz"
+    with tarfile.open(archive, "w:gz") as bundle:
+        for name in ("llama-server", "libggml-metal.dylib"):
+            entry = tarfile.TarInfo("llama-b13558/" + name)
+            entry.size = 1
+            entry.mode = 0o755
+            bundle.addfile(entry, io.BytesIO(b"x"))
+    model.extract_engine(archive)
+    assert (model.ENGINE / "llama-server").is_file()
+    assert (model.ENGINE / "libggml-metal.dylib").is_file()

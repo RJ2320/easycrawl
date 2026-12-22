@@ -79,3 +79,23 @@ def test_live_ui_and_layout(tmp_path, monkeypatch):
     finally:
         win._unsaved = False
         win.close()
+
+
+def test_explicit_comparison_reports_case_without_proposing_edits():
+    p = project.Project(rows=[["Editor", "", "AVERY"]])
+    p.version_up()
+    p.rows[0][2] = "Avery"
+    p.version_up()
+    reply = Desk(p).converse(None, "Compare v1 and v2. Include every change, including capitalization.",
+                             [], "", lambda t: None, lambda: False)
+    assert "AVERY" in reply.text and "Avery" in reply.text
+    assert reply.calls == ["versions"] and not reply.actions
+
+
+def test_name_navigation_uses_single_cited_cell_for_invalid_jump():
+    class Model:
+        def ask(self, *args, **kwargs):
+            return json.dumps(dict(answer="Avery at D1.", jump={"B1":"Editor", "D1":"Avery"}))
+    reply = Desk(project.Project(rows=[["Editor", "", "Avery"]])).converse(
+        Model(), "Who is the editor?", [], "", lambda t: None, lambda: False)
+    assert reply.jump == "D1"

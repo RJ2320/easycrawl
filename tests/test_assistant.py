@@ -189,3 +189,88 @@ def test_chat_uses_live_credit_version_over_old_context():
                       [("assistant", "You are on v7.")], "", lambda s: None, lambda: False)
         assert desk.read("history", {})["current_credit_version"] == seen[-1]
     assert seen == ["unnumbered", "v12", "v13", "v11"]
+
+
+def test_word_review_request_scope():
+    from crawl.assistant_tools import requests_word_review
+    assert requests_word_review("can you jump to each cell and show me the change, then i can approve")
+    assert requests_word_review("Review changes one by one")
+    assert requests_word_review("Help me make changes based on this new document")
+    assert requests_word_review("help me modify to match this document")
+    assert not requests_word_review("What changed in this document?")
+    assert not requests_word_review("Only update the sound department")
+    assert not requests_word_review("Why did this change?")
+
+
+def test_word_context_separates_ignored_notes_from_proposed_changes():
+    import json
+    from crawl.assistant_tools import Desk
+    from crawl.project import Project
+    p = Project(rows=[["Editor", "", "Alex"]])
+    source = [(1, "Editor ALEX"), (2, "Note: check billing"), (3, "Studio logo")]
+    d = Desk(p, source=source, columns={1:["Editor","ALEX"], 2:["Note: check billing"], 3:["Studio logo"]})
+    assert d.comparison()["skipped_paragraphs"] == source[1:]
+    assert len(d.revisions) == 1
+    class Local:
+        def ask(self, messages, *args, **kwargs):
+            context = json.loads(messages[-1]["content"].split("\nRequest:")[0])
+            data = json.loads(context["word_comparison"])
+            assert "ALEX" in data["word_edits"][0]
+            assert data["skipped_paragraphs"][0] == [2, "Note: check billing"]
+            return '{"answer":"Check paragraph 2."}'
+    reply = d.converse(Local(), "Anything ambiguous?", [], "", lambda s:None, lambda:False)
+    assert not reply.actions and p.rows[0][2] == "Alex"
+
+
+def test_word_review_explains_group_without_splitting_or_losing_names():
+    from crawl.assistant_tools import describe_word_edit
+    from crawl.changes import Change
+    old = [["","SOUND",""], ["Mixer","","Alex"], ["","","Taylor"]]
+    edit = Change("change", 2, 5, old, [["Additional sound","","Casey"]])
+    text = describe_word_edit(edit)
+    assert "“SOUND” heading and 2 credits" in text
+    assert "“Additional sound” for Casey" in text
+    assert "remove Alex and Taylor from this section" in text
+    assert " / " not in text and "→" not in text
+    move = Change("move", 1, 2, [old[1]], [["Editor","","Alex"]], insert_at=0)
+    text = describe_word_edit(move, [["Producer","","Lee"]])
+    assert "Alex moves just before Lee" in text and "from “Mixer” to “Editor”" in text
+    mark = "Sample credit statement for testing"
+    text = describe_word_edit(Change("change", 1, 2, [[mark+"™","",""]], [[mark+"®","",""]]))
+    assert "final character changes from “™” to “®”" in text
+
+
+def test_review_retains_continuations_styles_and_later_offsets():
+    import pytest
+    from crawl import changes
+    from crawl.assistant_tools import Desk, WordReview
+    from crawl.project import Project
+    rows = [["","SOUND",""],["Mixer","","Alex"],["Sound Editors","","Jay"],
+            ["","","Elliot"],["Boom","","Lee"],["","POST",""],["Editor","","Jo"]]
+    desk = Desk(Project(rows=rows,cell_formats=[dict(start=3,end=3,column=2,bold=True)]))
+    desk.revisions = [
+        changes.Change("change",0,5,rows[:5],[["Additional Sound","","Casey"]]),
+        changes.Change("change",6,7,rows[6:],[["Editor","","Morgan"]])]
+    review = WordReview(desk)
+    class Session:
+        def ask(self, messages, *a, **kw):
+            assert "Sound Editors" in messages[-1]["content"]
+            return '{"answer":"Keep the sound editors.","keep":[3]}'
+    text, ids = review.assist(Session(), "Keep the sound editors", [], lambda:False)
+    assert ids == [3] and not review.kept
+    for invalid in ([4],[True],[99]):
+        with pytest.raises(ValueError):
+            review.customize(invalid)
+    assert review.customize(ids) == ["Sound Editors — Jay", "Elliot"]
+    assert "Keep · 4" in review.details()
+    plan = review.proposal()
+    assert desk.rows == rows and len(desk.rows)==7
+    assert plan.desk.rows[:3] == [rows[2], rows[3], ["Additional Sound","","Casey"]]
+    assert plan.desk.p.cell_formats == [dict(start=1,end=1,column=2,bold=True)]
+    review.live = plan.desk
+    review.accepted.append(1)
+    review.index += 1
+    assert review.current_change()[0] == "D5"
+    second = review.proposal()
+    assert second.desk.rows == plan.desk.rows[:4] + [["Editor","","Morgan"]]
+    assert second.desk.p.cell_formats == plan.desk.p.cell_formats

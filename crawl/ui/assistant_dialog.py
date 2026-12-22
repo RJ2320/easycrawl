@@ -8,7 +8,7 @@ from pathlib import Path
 from datetime import datetime
 
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QSettings
-from PySide6.QtGui import QColor, QPainter, QTextBlockFormat, QTextCharFormat, QTextCursor, QPixmap, QImage
+from PySide6.QtGui import QColor, QIcon, QPen, QPainterPath, QPainter, QTextBlockFormat, QTextCharFormat, QTextCursor, QPixmap, QImage
 from PySide6.QtWidgets import (
     QDialog, QMenu, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMessageBox, QPushButton, QTextEdit, QVBoxLayout, QTextBrowser, QPlainTextEdit,
@@ -16,6 +16,32 @@ from PySide6.QtWidgets import (
 
 from ..timing import frames_to_tc
 from .. import vision, chat_history, assistant, ingest, local_model, assistant_tools as tools
+
+
+def composer_icon(frame=False):
+    image = QPixmap(48, 48)
+    image.fill(Qt.transparent)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.scale(2, 2)
+    painter.setPen(QPen(QColor("#deefff"), 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    if frame:
+        painter.drawRoundedRect(2, 4, 20, 14, 2, 2)
+        painter.drawLine(9, 21, 15, 21)
+        painter.drawLine(12, 18, 12, 21)
+    else:
+        clip = QPainterPath()
+        clip.moveTo(20, 11)
+        clip.lineTo(11, 20)
+        clip.cubicTo(5, 26, -2, 18, 4, 12)
+        clip.lineTo(13, 3)
+        clip.cubicTo(17, -1, 23, 4, 19, 8)
+        clip.lineTo(10, 17)
+        clip.cubicTo(8, 19, 5, 16, 7, 14)
+        clip.lineTo(15, 6)
+        painter.drawPath(clip)
+    painter.end()
+    return QIcon(image)
 
 
 class Composer(QPlainTextEdit):
@@ -101,7 +127,7 @@ class Transcript(QTextBrowser):
         painter.end()
         super().paintEvent(event)
 
-    def message(self, who, text, follow=True):
+    def message(self, who, text, follow=True, links=()):
         user = who == "You"
         answer = who.startswith("Assistant")
         block = QTextBlockFormat()
@@ -123,7 +149,7 @@ class Transcript(QTextBrowser):
         # A line separator keeps multiline messages together in a single bubble.
         text = str(text).replace("\r\n", "\n").replace("\n", "\u2028")
         start = 0
-        for m in self.cells.finditer(text):
+        for m in (() if links else self.cells.finditer(text)):
             cursor.insertText(text[start:m.start()], style)
             link = QTextCharFormat(style)
             link.setAnchor(True)
@@ -133,6 +159,14 @@ class Transcript(QTextBrowser):
             cursor.insertText(m[0], link)
             start = m.end()
         cursor.insertText(text[start:], style)
+        for i, (target, label) in enumerate(links):
+            cursor.insertText("\u2028" if not i else "   ", style)
+            link = QTextCharFormat(style)
+            link.setAnchor(True)
+            link.setAnchorHref(target)
+            link.setForeground(QColor("#95d4ff"))
+            link.setFontUnderline(True)
+            cursor.insertText(label, link)
         if follow:
             bar = self.verticalScrollBar()
             self.document().size()
@@ -147,6 +181,7 @@ class Job(QThread):
         super().__init__()
         self.task = task
         self.question = question
+        self.explanation = False
         self.stopped = False
         self.discard = False
         self.error = ""
@@ -167,6 +202,8 @@ class AssistantDialog(QDialog):
         self.editor = window.sheet_editor
         self.session = local_model.Session()
         self.warmup = None
+        self.ahead = None
+        self.prepared = None
         self.idle = QTimer(self, singleShot=True)
         self.set_idle_minutes(QSettings("easycrawl", "Crawl").value("assistant/idleMinutes", 15, type=int))
         self.idle.timeout.connect(self.release_model)
@@ -197,37 +234,54 @@ class AssistantDialog(QDialog):
         self.clear = button(header, "New chat", self.new_chat)
         self.archive = button(header, "History", self.history_menu)
         self.archive.setToolTip("Local to this project on this computer · up to 25 chats or 512 KB. Attachments expire when you switch chats.")
-        self.notes = button(header, "Memory…", self.memory_dialog)
+        self.tracker = button(header, "Change tracker", self.show_tracker)
+        self.tracker.setToolTip("See assistant edits applied to this project")
         self.chat = Transcript()
         self.chat.setAcceptDrops(False)
         self.chat.viewport().setAcceptDrops(False)
-        self.chat.anchorClicked.connect(lambda url: self.locate(url.path()))
+        self.chat.anchorClicked.connect(self.chat_link)
         self.chat.setStyleSheet("QTextBrowser { padding: 4px; }")
         layout.addWidget(self.chat, 1)
-        files = QHBoxLayout()
-        layout.addLayout(files)
-        self.attach = button(files, "Attach file…", self.choose)
-        self.attach.setToolTip("Drop one credit file anywhere in this chat to compare it.")
-        self.frame_button = button(files, "Include frame", lambda: None)
-        self.frame_button.setCheckable(True)
-        self.frame_button.setToolTip("Include the current crawl frame with your next message. Visual questions can also request a frame automatically.")
-        self.tracker = button(files, "Change tracker", self.show_tracker)
-        self.tracker.setToolTip("See assistant edits applied to this project")
-        self.file = QLabel()
-        self.file.setStyleSheet("QLabel { padding: 8px; border: 1px solid #545d68; border-radius: 6px; }")
-        self.file.setTextFormat(Qt.RichText)
-        self.file.setOpenExternalLinks(False)
-        self.file.linkActivated.connect(self.file_link)
-        self.file.setWordWrap(True)
-        layout.addWidget(self.file)
+        self.attachment_id = ""
+        self.review = None
+        self.review_bar = QDialogButtonBox()
+        self.apply_next = self.review_bar.addButton("Apply", QDialogButtonBox.ActionRole)
+        self.skip_next = self.review_bar.addButton("Skip", QDialogButtonBox.ActionRole)
+        self.exact = self.review_bar.addButton("Exact changes", QDialogButtonBox.ActionRole)
+        self.exact.clicked.connect(self.show_exact)
+        self.end_review = self.review_bar.addButton("Stop review", QDialogButtonBox.ActionRole)
+        for control in (self.apply_next, self.skip_next, self.exact, self.end_review):
+            control.setAutoDefault(False)
+        self.apply_next.clicked.connect(lambda: self.decide(True))
+        self.skip_next.clicked.connect(lambda: self.decide(False))
+        self.end_review.clicked.connect(self.stop_review)
+        review_row = QHBoxLayout()
+        self.applied_status = QLabel()
+        self.applied_status.setWordWrap(True)
+        review_row.addWidget(self.applied_status, 1)
+        review_row.addWidget(self.review_bar)
+        layout.addLayout(review_row)
         self.activity = QLabel()
         self.activity.setTextFormat(Qt.RichText)
         self.activity.setWordWrap(True)
         self.activity.linkActivated.connect(self.toggle_activity)
         layout.addWidget(self.activity)
         self.action = button(layout, "Review proposed changes…", self.execute)
+        self.draft_attachment = None
+        self.chip = button(layout, "", self.remove_draft)
+        self.chip.setAccessibleName("Remove pending attachment")
+        layout.setAlignment(self.chip, Qt.AlignLeft)
         bar = QHBoxLayout()
         layout.addLayout(bar)
+        self.attach = button(bar, "", self.choose)
+        self.frame_button = button(bar, "", lambda: None)
+        for control, label in ((self.attach, "Attach file"), (self.frame_button, "Include frame")):
+            control.setIcon(composer_icon(control is self.frame_button))
+            control.setAccessibleName(label)
+            control.setFixedSize(36, 34)
+            control.setStyleSheet("QPushButton { padding: 4px; } QPushButton:checked { background: #17699c; }")
+        self.frame_button.setCheckable(True)
+        self.frame_button.setToolTip("Include the current crawl frame with your next message. The assistant can also request it automatically.")
         self.entry = Composer()
         self.entry.pasted.connect(self.paste_image)
         self.entry.setPlaceholderText("Ask about the credits or selected cells…")
@@ -311,6 +365,8 @@ class AssistantDialog(QDialog):
         if self.thread in self.chats:
             menu.addSeparator()
             menu.addAction("Delete current chat…", self.delete_chat)
+        menu.addSeparator()
+        menu.addAction("Project memory…", self.memory_dialog)
         menu.exec(self.archive.mapToGlobal(self.archive.rect().bottomLeft()))
 
     def delete_chat(self):
@@ -325,6 +381,8 @@ class AssistantDialog(QDialog):
             self.stop()
             self.job.discard = True
         self.entry.clear()
+        self.draft_attachment = None
+        self.chip.hide()
         self.thread = chat or {"id": uuid.uuid4().hex, "date": datetime.now().strftime("%b %d %H:%M"),
                                "messages": []}
         self.verify_pending = None
@@ -343,17 +401,19 @@ class AssistantDialog(QDialog):
             self.history.append(("user" if who == "You" else "assistant", text))
         if self.history:
             self.history = self.history[-19:] + [("user", "Resuming history. No previous attachments or proposals are active. Check current project data again.")]
-        self.file.clear()
-        self.file.hide()
+        self.attachment_id = ""
+        self.stop_review()
         self.action.hide()
         self.controls()
 
     def controls(self):
         self.activity_state()
         busy = self.job is not None
-        for widget in (self.clear, self.archive, self.attach, self.frame_button, self.action, self.notes):
+        for widget in (self.clear, self.archive, self.attach, self.frame_button, self.action):
             widget.setEnabled(not busy)
-        self.file.setEnabled(not busy)
+        for control in (self.apply_next, self.skip_next, self.end_review):
+            control.setEnabled(not busy)
+        self.chip.setEnabled(not busy)
         self.submit.setText("■ Stop" if busy else "Send")
         self.submit.setEnabled(True)
         self.submit.setToolTip("Esc to stop. Type and press Enter to redirect." if busy else "Send (Enter)")
@@ -375,11 +435,12 @@ class AssistantDialog(QDialog):
             self.frame_button.setChecked(False)
             if self.reference:
                 self.file_link("detach")
-        self.submit.setEnabled(ready)
+        self.submit.setEnabled(ready or bool(self.draft_attachment))
         self.entry.setEnabled(ready)
-        self.entry.setPlaceholderText("Ask about the credits or selected cells…" if ready else
+        self.entry.setPlaceholderText("Add a message or send the attachment…" if ready and self.draft_attachment else
+                                      "Ask about the credits or selected cells…" if ready else
                                       "Enable local chat in Edit → Preferences…" if local_model.SUPPORTED else
-                                      "Local chat requires Windows x64")
+                                      "Local chat requires Windows x64 or an Apple silicon Mac")
         if ready and self.isVisible():
             self.entry.setFocus()
 
@@ -410,6 +471,11 @@ class AssistantDialog(QDialog):
 
     def release_model(self):
         self.idle.stop()
+        self.cancel_ahead()
+        if self.ahead:
+            self.ahead.wait()
+            self.ahead.deleteLater()
+            self.ahead = None
         if self.warmup:
             self.warmup.requestInterruption()
             self.warmup.wait()
@@ -452,6 +518,7 @@ class AssistantDialog(QDialog):
             self.chat.message("Assistant", text, follow)
 
     def run_job(self, task, callback, question=""):
+        self.cancel_ahead()
         self.idle.stop()
         self.job = Job(task, question)
         self.job.partial.connect(self.show_partial)
@@ -464,11 +531,19 @@ class AssistantDialog(QDialog):
 
     def finish(self):
         job = self.sender()
+        if job is self.ahead:
+            self.ahead = None
+            if not job.stopped and not job.error and job.result:
+                self.prepared = (job.review_key, job.result)
+            job.deleteLater()
+            return
         if job is not self.job:
             return
         self.update_preview("")
         self.job = None
         self.controls()
+        if job.stopped and not job.discard and job.explanation and self.review:
+            self.show_explanation(self.review.current_change()[1])
         if job.stopped and job.question and not job.discard:
             self.say("Assistant", "Stopped.")
             self.remember("Assistant", "Stopped.")
@@ -520,6 +595,7 @@ class AssistantDialog(QDialog):
         self.release_model()
 
     def hideEvent(self, event):
+        self.cancel_ahead()
         if self.job:
             self.stop()
         super().hideEvent(event)
@@ -574,9 +650,7 @@ class AssistantDialog(QDialog):
         self.path, self.reference = path, part
         self.source, self.columns, self.pending = [], {}, None
         self.action.hide()
-        self.file.setText("<b>" + html.escape(Path(path).name) +
-                          '</b> · Image ready &nbsp; <a href="detach">Remove</a>')
-        self.file.show()
+        self.show_attachment()
         self.history.append(("user", "New reference image. Ignore earlier attachments."))
 
     def paste_image(self, image):
@@ -589,59 +663,118 @@ class AssistantDialog(QDialog):
         if image.width() * image.height() > 40000000:
             self.say("Attachment", "Use an image under 40 megapixels.")
             return
-        def encode_image(progress, cancelled):
+        self.queue_attachment("Pasted screenshot", image.copy())
+
+    def queue_attachment(self, path, image=None):
+        self.draft_attachment = (path, image)
+        name = Path(path).name
+        label = self.chip.fontMetrics().elidedText(name, Qt.ElideMiddle, max(120, self.width()-110))
+        self.chip.setText(label.replace("&", "&&") + "    ×")
+        self.chip.setToolTip(f"{name}\nRemove before sending")
+        self.chip.show()
+        self.refresh_model()
+
+    def remove_draft(self):
+        self.draft_attachment = None
+        self.chip.hide()
+        self.refresh_model()
+
+    def load_file(self, path):
+        if Path(path).suffix.lower() in vision.IMAGE_SUFFIXES and not local_model.vision_enabled():
+            self.say("Attachment", "Image references require a vision model. Install the assistant in Preferences.")
+            return
+        self.queue_attachment(path)
+
+    def send_attachment(self, question):
+        path, image = self.draft_attachment
+        columns = {}
+        is_image = image is not None or Path(path).suffix.lower() in vision.IMAGE_SUFFIXES
+
+        def read(progress, cancelled):
+            if not is_image:
+                return assistant.source_lines(path, columns)
+            if image is None:
+                return vision.reference(path)
             from PIL import Image
             rgba = image.convertToFormat(QImage.Format_RGBA8888)
             pil = Image.frombytes("RGBA", (rgba.width(), rgba.height()), bytes(rgba.constBits()))
             return vision.image_part(pil)
-        self.run_job(encode_image, lambda part: self.attach_image("Pasted screenshot", part))
-
-    def load_file(self, path):
-        if Path(path).suffix.lower() in vision.IMAGE_SUFFIXES:
-            if not local_model.vision_enabled():
-                self.say("Attachment", "Image references require Qwen3-VL.")
-                return
-
-            self.run_job(lambda progress, cancelled: vision.reference(path),
-                         lambda part: self.attach_image(path, part))
-            return
-        columns = {}
-
-        def read(progress, cancelled):
-            return assistant.source_lines(path, columns)
 
         def loaded(source):
             if not source:
                 self.say("Empty file", "No readable text found.")
                 return
+            self.remove_draft()
+            if question and self.entry.text().strip() == question:
+                self.entry.clear()
+            if is_image:
+                self.attach_image(path, source)
+                if question:
+                    self.send(question)
+                return
             self.reference = None
             self.path, self.source, self.columns = path, source, columns
             self.history.append(("user", "New attachment. Disregard previous comparison results."))
             self.action.hide()
-            self.file.setText("<b>" + html.escape(Path(path).name) + "</b> · Ready<br>" +
-                              ' &nbsp; <a style="color:#68beff" href="diff">Differences</a>'
-                              ' &nbsp; <a style="color:#68beff" href="review">Review edits</a>'
-                              ' &nbsp; <a style="color:#68beff" href="detach">Remove</a>')
-            self.file.show()
+            self.show_attachment()
+            if question:
+                self.send(question)
+                return
             if columns:
                 edits = assistant.word_changes(self.editor.rows(), source, columns)
-                self.say("Word comparison", f"{len(edits)} proposed edits. Review edits shows exact names and rows. "
-                         "Check Differences for skipped material, including logo references and production notes.")
+                self.say("Assistant", f"I found {len(edits)} proposed edit{'s' if len(edits)!=1 else ''}. "
+                         "Choose Review one by one to see each change in the crawl. "
+                         "Differences includes skipped notes and artwork references.")
             else:
                 self.say("File attached", "Differences shows the full text comparison. Review edits opens the importer.")
             self.controls()
 
         self.run_job(read, loaded)
 
+    def show_attachment(self):
+        self.stop_review()
+        self.pending = None
+        self.attachment_id = uuid.uuid4().hex
+        commands = []
+        if self.columns:
+            commands.extend([("step", "Review one by one"), ("review", "Review all")])
+            if local_model.ready():
+                commands.append(("inspect", "Ask Gemma" if local_model.gemma_installed() else "Ask AI"))
+        elif self.source:
+            commands.append(("review", "Review edits"))
+        if self.source:
+            commands.append(("diff", "Differences"))
+        commands.append(("detach", "Remove"))
+        self.chat.message("You", Path(self.path).name,
+                          links=[(f"attachment:{self.attachment_id}/{key}", title) for key,title in commands])
+
+    def chat_link(self, url):
+        if url.scheme() == "cell":
+            self.locate(url.path())
+        elif url.scheme() == "attachment":
+            token, _, command = url.path().partition("/")
+            if token == self.attachment_id and token:
+                self.file_link(command)
+            else:
+                self.say("Attachment", "This attachment is no longer active. Attach it again to review it.")
+
     def file_link(self, link):
         if self.job or not self.path:
             return
-        if link == "diff":
+        if link == "inspect":
+            self.send("Which changes or skipped Word paragraphs need a closer look? Check for moved credits, "
+                      "possible production notes and missing names. Explain briefly without proposing edits.", read_only=True)
+        elif link == "step":
+            self.start_review(self.capture())
+        elif link == "diff":
             self.show_diff()
         elif link == "review":
+            self.stop_review()
             self.revise()
         elif link == "detach":
-            self.file.hide()
+            self.attachment_id = ""
+            self.stop_review()
+            self.say("Attachment", "Removed " + Path(self.path).name)
             self.reference = None
             self.path, self.source, self.columns = "", [], {}
             self.pending = None
@@ -833,22 +966,25 @@ class AssistantDialog(QDialog):
                 settings.remove(key)
             self.say("Project memory", "Preferences saved locally." if note else "Preferences removed.")
 
-    def send(self, question=""):
+    def send(self, question="", *, read_only=False):
         if self.job:
             draft = self.entry.text().strip()
-            if self.job.question and 0 < len(draft) <= 4000 and not self.redirect:
+            if (self.job.question or self.job.explanation) and 0 < len(draft) <= 4000 and not self.redirect:
                 self.entry.clear()
                 self.stop(draft)
+            return
+        draft = not question
+        question = question or self.entry.text().strip()
+        if len(question) > 4000:
+            self.state.setText("Please shorten to 4,000 characters")
+            return
+        if draft and self.draft_attachment:
+            self.send_attachment(question if local_model.ready() else "")
             return
         if not local_model.ready():
             self.refresh_model()
             return
-        draft = not question
-        question = question or self.entry.text().strip()
         if not question:
-            return
-        if len(question) > 4000:
-            self.state.setText("Please shorten to 4,000 characters")
             return
         self.activity.hide()
         self.action.hide()
@@ -869,10 +1005,10 @@ class AssistantDialog(QDialog):
                 self.history.append(("user", question))
                 self.say("Memory","I’ll use that in this chat. Save the project to enable persistent preferences.")
             elif len(note) > 1400:
-                self.say("Memory","No space left. Edit Memory to shorten the saved preferences.")
+                self.say("Memory","No space left. Use History → Project memory to shorten the saved preferences.")
             else:
                 QSettings("easycrawl", "Crawl").setValue(key,note)
-                self.say("Memory","Saved for this project. You can edit or clear it in Memory.")
+                self.say("Memory","Saved for this project. You can edit or clear it in History → Project memory.")
             return
         if not self.frame_button.isChecked() and not self.reference:
             fact = tools.quick_fact(question, self.window.project, self.window.build,
@@ -882,7 +1018,22 @@ class AssistantDialog(QDialog):
                 self.remember("Assistant", fact)
                 self.history = (self.history + [("user", question), ("assistant", fact)])[-20:]
                 return
+        if self.review and not self.applied and not read_only and not self.frame_button.isChecked():
+            self.ask_review(question)
+            return
+        self.general_question(question, read_only)
+
+    def general_question(self, question, read_only=False):
         desk = self.capture()
+        if self.applied:
+            desk.live["just_applied"] = self.applied["details"]
+            read_only = True
+        else:
+            self.stop_review()
+        if not read_only and desk.columns and tools.requests_word_review(question):
+            self.history.append(("user", question))
+            self.start_review(desk)
+            return
         if local_model.vision_enabled():
             desk.vision = True
             desk.reference = self.reference
@@ -893,7 +1044,16 @@ class AssistantDialog(QDialog):
         def answered(reply):
             if not self.current(desk):
                 return
+            if read_only:
+                reply.actions = []
+                reply.jump = ""
+            self.prepare_next()
             navigation = f"\nGo to {reply.jump}" if reply.jump else ""
+            word_review = len(reply.actions) == 1 and reply.actions[0].get("action") == "revision"
+            if word_review:
+                self.history.append(("user", question))
+                self.start_review(desk, reply.actions[0].get("ids"))
+                return
             self.say("Assistant · proposed edits" if reply.actions else "Assistant", reply.text + navigation)
             if reply.calls:
                 self.checks = list(dict.fromkeys(reply.calls))
@@ -914,6 +1074,203 @@ class AssistantDialog(QDialog):
 
         self.run_job(lambda status, cancelled, preview: desk.converse(
             self.session, question, history, memory, status, cancelled, preview), answered, question)
+
+    def cancel_ahead(self):
+        self.prepared = None
+        if self.ahead and not self.ahead.stopped:
+            self.ahead.stopped = True
+            self.ahead.requestInterruption()
+            self.session.interrupt()
+
+    def prepare_next(self):
+        review = self.review
+        if (not review or review.index+1 >= len(review.ids) or self.job or self.ahead
+                or self.prepared or not local_model.ready() or not self.isVisible()):
+            return
+        # Compute only the next prompt, never stage or apply a speculative edit.
+        following = copy.copy(review)
+        following.index += 1
+        facts = following.review_facts()
+        self.ahead = Job(self.explanation_task(facts))
+        self.ahead.review_key = (review, following.index, facts)
+        self.ahead.finished.connect(self.finish)
+        self.ahead.start()
+
+    def explanation_task(self, facts):
+        def explain(status, cancelled):
+            try:
+                return tools.WordReview.ask_about(facts, self.session, "", [], cancelled)[0]
+            except (ValueError, OSError, RuntimeError, TypeError):
+                return facts["exact_summary"]
+        return explain
+
+    def stop_review(self):
+        self.cancel_ahead()
+        self.applied = None
+        self.applied_status.hide()
+        self.review = None
+        self.review_bar.hide()
+
+    def start_review(self, desk, ids="all"):
+        self.stop_review()
+        self.action.hide()
+        if not desk.revisions:
+            self.say("Assistant", "No proposed text edits remain. Check Differences for notes and artwork.")
+            return
+        try:
+            self.review = tools.WordReview(desk, ids)
+        except ValueError as exc:
+            self.say("Review", str(exc))
+            return
+        self.show_change()
+
+    def show_change(self):
+        review = self.review
+        if review.finished:
+            count = len(review.accepted)
+            message = f"Review complete. {count} applied, {review.index-count} skipped."
+            if count:
+                message += " Save the project to keep these changes."
+            self.stop_review()
+            self.say("Assistant", message)
+            self.remember("Assistant", message)
+            return
+        target, fallback = review.current_change()
+        self.applied = None
+        self.applied_status.hide()
+        self.skip_next.show()
+        self.apply_next.setText("Apply")
+        self.review_bar.show()
+        self.locate(target)
+        if not local_model.ready():
+            self.show_explanation(fallback)
+            return
+
+        facts = review.review_facts()
+        key = (review, review.index, facts)
+        if self.prepared and self.prepared[0] == key:
+            _, explanation = self.prepared
+            self.prepared = None
+            self.show_explanation(explanation)
+            return
+        if self.ahead and not self.ahead.stopped and self.ahead.review_key == key:
+            # Promote an in-flight request without reissuing it.
+            self.idle.stop()
+            self.job, self.ahead = self.ahead, None
+            self.callback = self.show_explanation
+            self.controls()
+        else:
+            self.run_job(self.explanation_task(facts), self.show_explanation)
+        self.job.explanation = True
+        self.state.setText("Reading the change…")
+
+    def show_explanation(self, explanation):
+        review = self.review
+        if not review:
+            return
+        if not self.current(review.live):
+            self.stop_review()
+            return
+        target, _ = review.current_change()
+        message = f"{explanation}\n\n{target} · {review.index+1} of {len(review.ids)}"
+        self.say("Assistant", message)
+        self.remember("Assistant", message)
+        self.history.append(("assistant", "Pending review: " + message))
+        self.prepare_next()
+
+    def show_exact(self):
+        if self.review:
+            box = QMessageBox(self)
+            box.setWindowTitle("Exact changes")
+            box.setTextFormat(Qt.PlainText)
+            box.setText(self.applied["details"] if self.applied else self.review.details())
+            box.exec()
+
+    def ask_review(self, question):
+        review = self.review
+        if not self.current(review.live):
+            self.stop_review()
+            return
+        history = list(self.history)
+
+        def answer(result):
+            if self.review is not review or not self.current(review.live):
+                self.stop_review()
+                return
+            text, keep = result
+            if text is None:
+                self.general_question(question)
+                return
+            if keep is not None:
+                retained = review.customize(keep)
+                if retained:
+                    text = "I’ll keep " + " · ".join(retained) + "."
+                else:
+                    text = "I’ve restored the original proposal."
+                text += "\n" + review.current_change()[1]
+            self.say("Assistant", text)
+            self.remember("Assistant", text)
+            self.history.extend([("user",question), ("assistant",text)])
+            self.prepare_next()
+
+        self.run_job(lambda status, cancelled, preview: review.assist(
+            self.session, question, history, cancelled), answer, question)
+
+    def decide(self, apply):
+        review = self.review
+        if self.job or not review:
+            return
+        if not self.current(review.live):
+            self.stop_review()
+            return
+        if self.applied:
+            if not apply:
+                return
+            review.accepted.append(review.number)
+        elif apply:
+            plan = review.proposal()
+            details = review.details()
+            rows = plan.desk.rows
+            link = plan.revision_links[-1]
+            # Moves and insertions are checked at their destination. A removal
+            # leaves the nearest surviving row as the visual reference.
+            target = link["cell"] if link else (
+                tools.address(min(review.current_edit().start, len(rows)-1), 0) if rows else "")
+            self.commit(review.live, plan, reviewing=True)
+            review.live = self.capture()
+            self.applied = dict(target=target, rows=rows, details=details)
+            self.skip_next.hide()
+            self.apply_next.setText("Done" if review.index+1 == len(review.ids) else "Next")
+            self.applied_status.setText("Checking preview…")
+            self.applied_status.show()
+            if target:
+                self.locate(target)
+            message = "Applied." if not link else f"Applied at {target}."
+            if not link and target:
+                message = f"Removed. Showing the remaining credits near {target}."
+            self.say("EasyCrawl", message)
+            self.remember("EasyCrawl", message)
+            if self.window.build and self.window.build.crawl.source_rows == rows:
+                self.check_applied(self.window.build)
+            return
+        else:
+            decision = "Skipped. I left this one as it was."
+            self.say("EasyCrawl", decision)
+            self.remember("EasyCrawl", decision)
+            self.history.append(("assistant", "The user skipped this change."))
+        review.index += 1
+        self.show_change()
+
+    def check_applied(self, build):
+        expected = self.applied["rows"]
+        if self.editor.rows() != expected or build.crawl.source_rows != expected:
+            self.applied_status.setText("Check changes")
+            self.applied_status.setToolTip("The spreadsheet or rebuilt crawl differs from the approved rows.")
+            return
+        self.applied_status.setText("✓ Verified")
+        self.applied_status.setToolTip("The spreadsheet and rebuilt crawl use the approved credit rows.")
+        if self.applied["target"]:
+            self.window.seek_row(int(self.applied["target"][1:]))
 
     def execute(self):
         desk, actions = self.pending
@@ -1030,7 +1387,7 @@ class AssistantDialog(QDialog):
         if dialog.exec() and self.current(desk):
             self.commit(desk,plan)
 
-    def commit(self, desk, plan):
+    def commit(self, desk, plan, reviewing=False):
         win = self.window
         p = win.project
         proposed = plan.desk.p
@@ -1039,7 +1396,7 @@ class AssistantDialog(QDialog):
             return
         snapshot = p.create_snapshot("Before assistant changes",rows=desk.rows)
         win.tabs.setCurrentWidget(self.editor)
-        self.verify_pending = desk, plan.desk
+        self.verify_pending = None if reviewing else (desk, plan.desk)
         for key in ("rows","overrides","arrangements","spacer_rows","cell_formats","base_rows",
                     "hidden_rows","base_hidden_rows","music_blocks","logo_settings","import_notes"):
             setattr(p,key,copy.deepcopy(getattr(proposed,key)))
@@ -1062,13 +1419,19 @@ class AssistantDialog(QDialog):
                                          [tools.anchor(p.rows,t) for t in plan.targets])
         self.action.hide()
         message = "Applied to the open project. Press Ctrl+S to save. Checking the rebuilt crawl…"
-        self.say("EasyCrawl",message)
+        if not reviewing:
+            self.say("EasyCrawl",message)
         self.remember("EasyCrawl", "Applied after approval: " + "; ".join(plan.labels))
         self.history.append(("assistant","Applied after approval: "+ "; ".join(plan.labels)))
-        if plan.targets and plan.targets[0]:
+        if not reviewing and plan.targets and plan.targets[0]:
             win.seek_row(int(plan.targets[0][1:]))
 
     def on_rebuilt(self, build):
+        if self.applied:
+            self.check_applied(build)
+        elif self.review and self.editor.rows() == self.review.live.rows:
+            target, _ = self.review.current_change()
+            self.window.seek_row(int(target[1:]))
         if self.verify_pending is None:
             return
         before, proposed = self.verify_pending

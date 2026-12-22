@@ -22,7 +22,10 @@ def qt_application_lifetime():
 
 
 @pytest.fixture(autouse=True)
-def prevent_real_model_preload(monkeypatch):
+def prevent_real_model_preload(monkeypatch, tmp_path):
     """UI tests must not allocate the user's GPU or start a model server."""
+    from crawl import local_model
+    monkeypatch.setattr(local_model, "GEMMA", tmp_path / "gemma")
+    monkeypatch.setattr(local_model, "MODEL", tmp_path / local_model.MODEL_NAME)
     from crawl.local_model import Session
     monkeypatch.setattr(Session, "preload", lambda self, cancelled: None)

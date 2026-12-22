@@ -11,7 +11,7 @@ from .assistant_dialog import Job
 
 
 PROMPTED = "assistant/setupOffered"
-FOLDER = "assistant/modelFolder"
+FOLDER = "assistant/gemmaFolder"
 VISION = "assistant/useVision"
 
 
@@ -21,12 +21,12 @@ class ModelSetup(QDialog):
         self.setWindowTitle("EasyCrawl · Optional local assistant")
         self.setMinimumWidth(470)
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("<b>Download Qwen3-VL 8B for chat and visual review?</b>"))
-        intro = QLabel("Chat runs on this computer. Download about 6.22 GB from Hugging Face "
+        layout.addWidget(QLabel("<b>Install the optional AI assistant?</b>"))
+        intro = QLabel("Gemma 4 12B runs locally for chat and visual review. Download about 7.33 GB from Hugging Face "
                        "and GitHub once for all projects. You can use EasyCrawl while it downloads.")
         intro.setWordWrap(True)
         layout.addWidget(intro)
-        group = QGroupBox("Model location · 6.19 GB")
+        group = QGroupBox("Storage location · 7.30 GB")
         layout.addWidget(group)
         box = QVBoxLayout(group)
         self.path = QLabel()
@@ -36,22 +36,22 @@ class ModelSetup(QDialog):
         box.addWidget(self.path)
         choices = QHBoxLayout()
         box.addLayout(choices)
-        default = QPushButton("With EasyCrawl" if getattr(sys, "frozen", False)
+        default = QPushButton("With EasyCrawl" if not local_model.MAC and getattr(sys, "frozen", False)
                               else "Default location")
         default.clicked.connect(lambda: self.select(local_model.default_folder()))
         choices.addWidget(default)
         browse = QPushButton("Choose folder…")
         browse.clicked.connect(self.browse)
         choices.addWidget(browse)
-        last = QSettings("easycrawl", "Crawl").value("assistant/pendingFolder", "")
-        self.select(last or (local_model.MODEL.parent if local_model.text_installed() else local_model.default_folder()))
+        last = QSettings("easycrawl", "Crawl").value("assistant/pendingGemmaFolder", "")
+        self.select(last or local_model.default_folder())
         note = QLabel("The engine stays in local app data. Choose the same folder to resume a download. Skip to continue "
                       "without chat. You can install it later in Edit → Preferences.")
         note.setWordWrap(True)
         layout.addWidget(note)
         buttons = QDialogButtonBox()
         skip = buttons.addButton("Skip for now", QDialogButtonBox.RejectRole)
-        buttons.addButton("Download Qwen", QDialogButtonBox.AcceptRole)
+        buttons.addButton("Install assistant", QDialogButtonBox.AcceptRole)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -76,7 +76,10 @@ def choose_folder(parent=None):
 def first_launch(settings):
     if not local_model.SUPPORTED:
         return None
-    saved = settings.value(FOLDER, "")
+    gemma = settings.value(FOLDER, "")
+    if gemma and Path(gemma).is_absolute():
+        local_model.GEMMA = Path(gemma)
+    saved = settings.value("assistant/modelFolder", "")
     if saved and Path(saved).is_absolute():
         local_model.MODEL = Path(saved) / local_model.MODEL_NAME
     local_model.VISION_ENABLED = settings.value(VISION, True, type=bool) or not local_model.text_installed()
@@ -102,7 +105,7 @@ class Preferences(QDialog):
         self.vision = QCheckBox("Use vision for layout and image review")
         self.vision.clicked.connect(self.switch_model)
         box.addWidget(self.vision)
-        self.upgrade = QPushButton("Add visual review…")
+        self.upgrade = QPushButton("Install Gemma 4 instead…")
         self.upgrade.clicked.connect(self.choose_download)
         box.addWidget(self.upgrade, 0, Qt.AlignLeft)
         idle_row = QHBoxLayout()
@@ -125,11 +128,11 @@ class Preferences(QDialog):
         box.addWidget(description)
         self.release = QPushButton("Free model memory")
         self.release.clicked.connect(self.release_memory)
-        self.release.setToolTip("Unload Qwen now. It will reload on the next request.")
+        self.release.setToolTip("Unload the assistant now. It will reload on the next request.")
         box.addWidget(self.release, 0, Qt.AlignLeft)
         group.setVisible(local_model.SUPPORTED)
         if not local_model.SUPPORTED:
-            notice = QLabel("Local AI chat currently requires Windows x64. Credit imports, revision review and exports are available without it.")
+            notice = QLabel("Local AI chat currently requires Windows x64 or an Apple silicon Mac. Credit imports, revision review and exports are available without it.")
             notice.setWordWrap(True)
             layout.addWidget(notice)
         self.manage = QPushButton()
@@ -171,21 +174,21 @@ class Preferences(QDialog):
             return
         installed = local_model.ready()
         self.model_name.setText(local_model.model_label())
-        self.vision.setVisible(local_model.vision_installed() and local_model.text_installed())
+        self.vision.setVisible(not local_model.gemma_installed() and local_model.vision_installed() and local_model.text_installed())
         self.vision.setChecked(local_model.vision_enabled())
-        self.upgrade.setVisible(installed and not local_model.vision_installed())
+        self.upgrade.setVisible(installed and not local_model.gemma_installed())
         self.release.setVisible(installed)
         self.manage.setVisible(local_model.SUPPORTED)
         self.manage.setEnabled(True)
-        self.manage.setText("Remove model…" if installed else "Download model…")
+        self.manage.setText("Remove model…" if installed else "Install assistant…")
         if not local_model.SUPPORTED:
-            self.status.setText("Local chat currently requires Windows x64.")
+            self.status.setText("Local chat currently requires Windows x64 or an Apple silicon Mac.")
         elif installed:
-            size = "6.19" if local_model.vision_enabled() else "5.03"
-            self.status.setText(f"Installed · {size} GB\n{local_model.MODEL.parent}")
+            size = "7.30" if local_model.gemma_installed() else "6.19" if local_model.vision_enabled() else "5.03"
+            self.status.setText(f"Installed · {size} GB\n{local_model.active_files()[0].parent}")
         else:
-            pending = QSettings("easycrawl", "Crawl").value("assistant/pendingFolder", "")
-            self.status.setText("Not installed · 6.22 GB download")
+            pending = QSettings("easycrawl", "Crawl").value("assistant/pendingGemmaFolder", "")
+            self.status.setText("Not installed · 7.33 GB download")
             if pending:
                 self.manage.setText("Resume download…")
 
@@ -201,8 +204,7 @@ class Preferences(QDialog):
             if chat and chat.job:
                 QMessageBox.information(self, "Assistant busy", "Wait for the current request or stop it in chat.")
                 return
-            files = ([local_model.MODEL.parent / name for name in (local_model.VL_NAME, local_model.PROJECTOR)]
-                     if local_model.vision_enabled() else [local_model.MODEL])
+            files = local_model.active_files()
             if QMessageBox.question(self, "Remove local model?",
                     "Delete these model files for all projects? Your projects and preferences will be kept.\n\n" + "\n".join(map(str, files)),
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
@@ -212,7 +214,7 @@ class Preferences(QDialog):
             try:
                 for path in files:
                     path.unlink()
-                if local_model.vision_installed():
+                if files == [local_model.MODEL] and local_model.vision_installed():
                     local_model.VISION_ENABLED = True
                     QSettings("easycrawl", "Crawl").setValue(VISION, True)
             except OSError as exc:
@@ -229,7 +231,7 @@ class Preferences(QDialog):
     def start_download(self, folder):
         if self.job:
             return
-        QSettings("easycrawl", "Crawl").setValue("assistant/pendingFolder", str(folder))
+        QSettings("easycrawl", "Crawl").setValue("assistant/pendingGemmaFolder", str(folder))
         self.upgrade.hide()
         self.vision.hide()
         self.manage.setText("Cancel download")
@@ -244,12 +246,13 @@ class Preferences(QDialog):
         job = self.job
         self.job = None
         if job.result:
-            local_model.MODEL = job.result
-            local_model.VISION_ENABLED = True
+            chat = self.parent().assistant_dialog
+            if chat and not chat.job:
+                chat.stop()
+            local_model.GEMMA = job.result.parent
             settings = QSettings("easycrawl", "Crawl")
             settings.setValue(FOLDER, str(job.result.parent))
-            settings.setValue(VISION, True)
-            settings.remove("assistant/pendingFolder")
+            settings.remove("assistant/pendingGemmaFolder")
         self.sync()
         if self.cancelled and not job.result:
             self.status.setText("Download paused. Choose the same folder to resume.")

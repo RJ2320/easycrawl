@@ -83,8 +83,15 @@ def test_redirect_stop_history_and_attachment(monkeypatch, tmp_path):
         source = tmp_path / 'test.txt'
         source.write_text('Sample Name')
         dlg.load_file(str(source))
+        assert not dlg.job and not dlg.source and dlg.entry.text() == 'draft'
+        assert 'test.txt' not in dlg.chat.toPlainText()
+        dlg.chip.click()
+        assert dlg.entry.text() == 'draft' and not dlg.draft_attachment
+        dlg.load_file(str(source))
+        dlg.entry.clear()
+        dlg.submit.click()
         wait_for(lambda: dlg.job is None)
-        assert 'Ready' in dlg.file.text() and dlg.entry.text() == 'draft'
+        assert 'test.txt' in dlg.chat.toPlainText() and not dlg.entry.text()
         assert 'Sample Name' not in dlg.history_path.read_text()
         dlg.reset()
         assert not dlg.source and not dlg.pending and 'Result D1' in dlg.chat.toPlainText()
@@ -192,6 +199,9 @@ def test_multiline_image_paste_and_activity(monkeypatch, tmp_path):
         image.fill(Qt.white)
         data.setImageData(image)
         dlg.entry.insertFromMimeData(data)
+        assert dlg.draft_attachment and not dlg.reference and not dlg.job
+        dlg.entry.clear()
+        dlg.submit.click()
         wait_for(lambda: dlg.job is None)
         assert dlg.reference["type"] == "image_url" and not dlg.source
         assert not dlg.history_path.exists()
@@ -202,6 +212,8 @@ def test_multiline_image_paste_and_activity(monkeypatch, tmp_path):
         assert "current frame" in dlg.activity.text()
         dlg.file_link("detach")
         assert dlg.reference is None
+        assert "Remove" in dlg.chat.toPlainText() and not dlg.attachment_id
+        dlg.chat.clear()
         dlg.say("You", "Question")
         dlg.update_preview("First")
         dlg.update_preview("First and second")

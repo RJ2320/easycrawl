@@ -1,4 +1,4 @@
-"""Optional Qwen runtime. Neither weights nor executables live in the checkout."""
+"""Optional local runtime. Neither weights nor executables live in the checkout."""
 from __future__ import annotations
 
 import hashlib
@@ -13,6 +13,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -20,7 +21,20 @@ import urllib.request
 import zipfile
 
 
-ROOT = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "EasyCrawl" / "Assistant"
+MAC = sys.platform == "darwin"
+DATA = Path.home() / "Library" / "Application Support" if MAC else Path(os.getenv("LOCALAPPDATA") or Path.home())
+ROOT = DATA / "EasyCrawl" / "Assistant"
+GEMMA = ROOT / "Gemma4" / "12b"
+GEMMA_NAME = "gemma-4-12b-it-Q4_K_M.gguf"
+GEMMA_SIZE = 7121861440
+GEMMA_SHA = "0a270ec9fe6b34f4a0d33992b6135117b484ebc4766ab76b51d4ae8c457e4c42"
+GEMMA_PROJECTOR = "mmproj-F16.gguf"
+GEMMA_PROJECTOR_SIZE = 175115840
+GEMMA_PROJECTOR_SHA = "91f086971e56d7a7d8d39e271873fccdb49541bd259d6e02c401a4f1cb7a219e"
+GEMMA_URL = ("https://huggingface.co/unsloth/gemma-4-12b-it-GGUF/resolve/"
+             "fc034cfff751157913579611efad8462ac1be606/")
+
+# Continue using existing Qwen downloads until the user opts into Gemma.
 MODEL_NAME = "Qwen3-8B-Q4_K_M.gguf"
 MODEL = ROOT / MODEL_NAME
 SIZE = 5027783488
@@ -30,24 +44,31 @@ VL_SIZE = 5027784800
 PROJECTOR_SIZE = 1159029824
 VISION_ENABLED = True
 ENGINE = ROOT / "b13558"
-SERVER = ENGINE / "llama-server.exe"
-SUPPORTED = sys.platform == "win32" and platform.machine().lower() in ("amd64", "x86_64")
+SERVER = ENGINE / ("llama-server" if MAC else "llama-server.exe")
+SUPPORTED = (MAC and platform.machine().lower() in ("arm64", "aarch64")) or sys.platform == "win32" and platform.machine().lower() in ("amd64", "x86_64")
 
 
 def default_folder():
-    if getattr(sys, "frozen", False):
+    if not MAC and getattr(sys, "frozen", False):
         return Path(sys.executable).parent / "Models"
-    return ROOT
+    return ROOT / "Gemma4" / "12b"
+
+
+def gemma_installed():
+    return all(path.is_file() and path.stat().st_size == size for path, size in (
+        (GEMMA / GEMMA_NAME, GEMMA_SIZE), (GEMMA / GEMMA_PROJECTOR, GEMMA_PROJECTOR_SIZE)))
 
 
 def vision_installed():
+    if gemma_installed():
+        return True
     folder = MODEL.parent
     return all(path.is_file() and path.stat().st_size == size for path, size in (
         (folder / VL_NAME, VL_SIZE), (folder / PROJECTOR, PROJECTOR_SIZE)))
 
 
 def vision_enabled():
-    return VISION_ENABLED and vision_installed()
+    return gemma_installed() or (VISION_ENABLED and vision_installed())
 
 
 def text_installed():
@@ -58,17 +79,44 @@ def ready():
     return SERVER.is_file() and (vision_enabled() or text_installed())
 
 
+def active_files():
+    if gemma_installed():
+        return [GEMMA / GEMMA_NAME, GEMMA / GEMMA_PROJECTOR]
+    if vision_enabled():
+        return [MODEL.parent / VL_NAME, MODEL.parent / PROJECTOR]
+    return [MODEL]
+
+
 def model_label():
+    if gemma_installed() or not ready():
+        return "Gemma 4 12B"
     return "Qwen3-VL 8B" if vision_enabled() else "Qwen3 8B"
 
 
-VL_URL = ("https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/"
-          "f982a07559d4a2f6c8744d840bf6fccab30eea96/")
-VL_SHA = "67d1659bfe71b89d50b45a4ad1a9e5b997e5bb16ce5da66a6a6167abd569e9e2"
-PROJECTOR_SHA = "ca524100ebf825c9a870db1c580d03879e0da0ab2541697e2458e64891cf9d38"
 ENGINE_SHA = "f4dd8333752e84e8a2c8a25ad7b920d19a6acdcd1fbbbe79a3452550af87fae5"
 ENGINE_URL = ("https://github.com/ggml-org/llama.cpp/releases/download/b13558/"
               "llama-b13558-bin-win-vulkan-x64.zip")
+
+
+if MAC:
+    ENGINE_SHA = "3f042c6f55f25c48b4929fc5a298030fbb6118f6efbd683b02032b1714e21ed2"
+    ENGINE_URL = ("https://github.com/ggml-org/llama.cpp/releases/download/b13558/"
+                  "llama-b13558-bin-macos-arm64.tar.gz")
+
+
+def extract_engine(archive):
+    if MAC:
+        # Keep the relative dylib links and executable permissions together.
+        with tempfile.TemporaryDirectory(dir=ROOT) as stage:
+            with tarfile.open(archive, "r:gz") as bundle:
+                bundle.extractall(stage, filter="data")
+            source = Path(stage) / "llama-b13558"
+            if not (source / "llama-server").is_file():
+                raise RuntimeError("Missing Apple silicon engine.")
+            shutil.copytree(source, ENGINE, symlinks=True, dirs_exist_ok=True)
+    else:
+        with zipfile.ZipFile(archive) as bundle:
+            bundle.extractall(ENGINE)
 
 
 def partial(dest):
@@ -137,11 +185,12 @@ def download(url, dest, checksum, progress, cancelled, size):
 
 def install(progress, cancelled, folder):
     if not SUPPORTED:
-        raise RuntimeError("Local chat requires 64-bit Windows.")
+        raise RuntimeError("Local chat requires Windows x64 or an Apple silicon Mac.")
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     ROOT.mkdir(parents=True, exist_ok=True)
-    files = [(folder / VL_NAME, VL_SHA, VL_SIZE), (folder / PROJECTOR, PROJECTOR_SHA, PROJECTOR_SIZE)]
+    files = [(folder / GEMMA_NAME, GEMMA_SHA, GEMMA_SIZE),
+             (folder / GEMMA_PROJECTOR, GEMMA_PROJECTOR_SHA, GEMMA_PROJECTOR_SIZE)]
     remaining = sum(max(0, size - (partial(path).stat().st_size if partial(path).is_file() else 0))
                     for path, _, size in files if not path.exists())
     if shutil.disk_usage(folder).free < remaining:
@@ -151,17 +200,15 @@ def install(progress, cancelled, folder):
     if cancelled():
         raise InterruptedError()
     if not SERVER.is_file():
-        archive = ROOT / "engine.zip"
-        download(ENGINE_URL, archive, ENGINE_SHA, progress, cancelled, 31114089)
-        with zipfile.ZipFile(archive) as bundle:
-            bundle.extractall(ENGINE)
+        archive = ROOT / ("engine.tar.gz" if MAC else "engine.zip")
+        download(ENGINE_URL, archive, ENGINE_SHA, progress, cancelled, 17874005 if MAC else 31114089)
+        extract_engine(archive)
         if not SERVER.is_file():
             raise RuntimeError("Engine installation failed.")
         archive.unlink()
     for dest, checksum, size in files:
-        download(VL_URL + dest.name, dest, checksum, progress, cancelled, size)
-    # MODEL remains the legacy filename used to locate either model in this folder.
-    return folder / MODEL_NAME
+        download(GEMMA_URL + dest.name, dest, checksum, progress, cancelled, size)
+    return folder / GEMMA_NAME
 
 
 def gpu_free_mib():
@@ -169,7 +216,7 @@ def gpu_free_mib():
     try:
         result = subprocess.run([str(SERVER), "--list-devices"], cwd=ENGINE,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                creationflags=subprocess.CREATE_NO_WINDOW, timeout=6)
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=6)
         free = re.findall(rb"(\d+) MiB free", result.stdout)
         return max(map(int, free)) if free else None
     except (OSError, subprocess.TimeoutExpired):
@@ -222,6 +269,7 @@ class Session:
 
     def __init__(self):
         self._startup = threading.Lock()
+        self._request = threading.Lock()
 
     def preload(self, cancelled):
         self.start(cancelled)
@@ -259,8 +307,8 @@ class Session:
             self._startup.release()
 
     def _start(self, cancelled):
-        vision = vision_enabled()
-        weights = MODEL.parent / VL_NAME if vision else MODEL
+        weights, *projector = active_files()
+        vision = projector[0] if projector else None
         if self.process and self.process.poll() is None and self.healthy and self.weights == weights:
             return
         if not ready():
@@ -290,12 +338,12 @@ class Session:
                 "--host", "127.0.0.1", "--port", str(self.port), "--api-key", self.key,
                 "-c", "16384", "-np", "1", "--reasoning", "off", "--no-warmup"]
         if vision:
-            args.extend(["--mmproj", str(weights.parent / PROJECTOR)])
+            args.extend(["--mmproj", str(vision)])
         if self.cpu_only:
             args.extend(["--device", "none", "-ngl", "0", "--no-mmproj-offload"])
         else:
             args.extend(["--fit", "on", "--fit-target", "2048"])
-        self.process = subprocess.Popen(args, cwd=ENGINE, creationflags=subprocess.CREATE_NO_WINDOW,
+        self.process = subprocess.Popen(args, cwd=ENGINE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                         stderr=subprocess.DEVNULL)
         deadline = time.monotonic() + 90
@@ -318,6 +366,12 @@ class Session:
         raise TimeoutError("The local engine took too long to start.")
 
     def ask(self, messages, cancelled=lambda: False, *, structured=False, preview=None):
+        # Only one request can own the interruptible socket. A cancelled background
+        # explanation may still be unwinding when the user sends a question.
+        with self._request:
+            return self._ask(messages, cancelled, structured, preview)
+
+    def _ask(self, messages, cancelled, structured, preview):
         if cancelled():
             raise InterruptedError()
         self.start(cancelled)

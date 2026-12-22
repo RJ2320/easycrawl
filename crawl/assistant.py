@@ -93,7 +93,7 @@ def proposal(answer, rows, selection):
 
 
 
-def word_changes(rows, source, columns):
+def word_changes(rows, source, columns, *, skipped=None):
     """Align paragraphs to existing credits. Keep spreadsheet layout and artwork.
     The full unfiltered comparison is always available separately.
     """
@@ -109,6 +109,9 @@ def word_changes(rows, source, columns):
             in_note = i if not s.endswith(")") and not s.endswith(".") else False
         elif not notes.match(s) and s.casefold() not in logos:
             incoming.append((i, s))
+            continue
+        if skipped is not None:
+            skipped.append((i, s))
     matcher = difflib.SequenceMatcher(None, [s for _, s in current],
                                       [s for _, s in incoming], autojunk=False)
     result = []
@@ -121,6 +124,8 @@ def word_changes(rows, source, columns):
             start = end = current[a-1][0] if a else 0
         old = rows[start:end]
         if any(any(ingest.logo_labels(v) for v in row) for row in old):
+            if skipped is not None:
+                skipped.extend(incoming[c:d])
             continue
         # A list addition immediately before a protected artwork block belongs
         # at the end of that list, even if a subsequent legal line changed.

@@ -15,13 +15,15 @@ Installed apps check for stable releases at startup. Starting with **v0.3.26**, 
 
 Python and FFmpeg come with the installers. Install your project fonts separately. Mac builds are not notarized. If macOS blocks the first launch, check **System Settings → Privacy & Security** for the option to open the app.
 
-## Optional local assistant on Windows x64
+## Optional local assistant
 
-EasyCrawl works without AI on Windows and Mac. Windows x64 users can download Qwen3-VL 8B for local credit chat and visual review on first launch or in **Edit → Preferences**. The two model files use about 6.19 GB, plus the local engine. Choose a folder with enough space. To resume an interrupted download, choose the same folder. Existing Qwen3 text installations can add visual review in Preferences.
+Use the same EasyCrawl download for your platform whether you want AI or not. On Windows x64 and Apple silicon Macs, choose **Install assistant** on first launch for local chat and visual review, or **Skip for now** to use the full editor without AI. You can install later in **Edit → Preferences**.
 
-Open **Assistant** to ask about the live sheet. Press Enter to send, Shift+Enter for a new line or Escape to stop a reply. Drop a credit file or paste a screenshot with Ctrl+V. Use **Include frame** to send the current crawl frame explicitly. The assistant can also request a frame for a visual question. Check proposed edits before applying them. Click a cell reference to locate it.
+The separate Gemma 4 12B download takes about 7.33 GB including the engine. Choose a storage folder and keep working while it downloads. To resume, choose the same folder. Existing Qwen users can continue using their installation or install Gemma from Preferences. Installing Gemma keeps your Qwen files.
 
-Chat runs locally. Saved projects keep up to 25 conversations or 512 KB of text on this computer, keyed to the project path. Attachments are temporary. Use **History** to reopen or delete a chat. Preferences controls how long the model stays loaded and lets you free its memory immediately. CPU fallback can be slower. Local AI chat is unavailable on Mac. The standard credit editor, imports, revision review and export still work there.
+Open **Assistant** to ask about the live sheet. Press Enter to send, Shift+Enter for a new line or Escape to stop a reply. Use the paperclip, drop a credit file or paste a screenshot with Ctrl+V. Add a prompt if you like, then press Send. For Word files, choose **Review one by one** to apply or skip each change. During review, ask a follow-up such as “Who would be removed?” or “Keep the sound editors.” Use **Exact changes** to check the proposed result. **Apply** holds the preview on the updated credit. **Verified** means the spreadsheet and the rebuilt crawl use the approved rows. Check the layout visually, then choose **Next**. The assistant prepares the next explanation in the background. **Skip** advances immediately. **Ask Gemma** can flag ambiguous edits and skipped notes. **Differences** shows the full text comparison. Use **Include frame** to send the current crawl frame explicitly. The assistant can also request a frame for a visual question. Check proposed edits before applying them. Click a cell reference to locate it.
+
+Chat runs locally. Saved projects keep up to 25 conversations or 512 KB of text on this computer, keyed to the project path. Attachments are temporary. Use **History** to reopen or delete a chat. Preferences controls how long the model stays loaded and lets you free its memory immediately. CPU fallback can be slower.
 
 ## Try a sample spreadsheet
 
