@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.3.28
+
+- Install the optional Gemma 4 12B assistant for local chat and visual review on Windows x64 and Apple silicon Macs. The separate download uses about 7.33 GB. Skip setup or install later in Edit → Preferences. Existing Qwen installations still work.
+- Attach a revision or screenshot, add a prompt and press Send when ready. Find Change tracker at the top of the chat.
+- Review Word revisions one at a time. Ask follow-up questions, keep selected credit groups and inspect the exact changes before approving them. EasyCrawl compares the text and Gemma can flag ambiguous edits and skipped notes.
+- Apply holds the preview on the updated credit. Verified means the spreadsheet and rebuilt crawl use the approved rows. Check the layout visually, then choose Next. The assistant prepares the next explanation in the background.
+
 ## 0.3.27
 
 - Keep numbered credit versions and snapshots in a single project. Projects opened directly now appear in Recent Projects.
